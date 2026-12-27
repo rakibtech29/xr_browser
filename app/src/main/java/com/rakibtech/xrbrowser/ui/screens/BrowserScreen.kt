@@ -519,6 +519,13 @@ fun BrowserScreen(
     ): WebView {
         val hasDocumentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         val initialZoom = tabs.firstOrNull { it.id == tabId }?.zoomPercent ?: 100
+        // Desktop toggle: present the matching desktop/mobile variant of this profile.
+        val tabProfile = FingerprintScriptBuilder.profileForDesktopMode(profile, desktopMode)
+        val tabInjectionScript = if (tabProfile === profile) {
+            injectionScript
+        } else {
+            FingerprintScriptBuilder.buildInjectionScript(tabProfile)
+        }
         return WebView(ctx).apply {
             val webView = this
             layoutParams = ViewGroup.LayoutParams(
@@ -553,7 +560,7 @@ fun BrowserScreen(
                 builtInZoomControls = true
                 displayZoomControls = false
                 textZoom = initialZoom
-                userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(profile.userAgent)
+                userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(tabProfile.userAgent)
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setSupportMultipleWindows(true)
                 // Always deliver window.open/target=_blank to onCreateWindow so our popup policy handles & offers Open/BG buttons
@@ -634,7 +641,7 @@ fun BrowserScreen(
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
                         this,
-                        injectionScript,
+                        tabInjectionScript,
                         setOf("*"),
                     )
                 }
@@ -698,7 +705,7 @@ fun BrowserScreen(
                         )
                     }
                     if (!hasDocumentStart) {
-                        view?.evaluateJavascript(injectionScript, null)
+                        view?.evaluateJavascript(tabInjectionScript, null)
                     }
                 }
 
@@ -722,7 +729,7 @@ fun BrowserScreen(
                         )
                     }
                     if (!hasDocumentStart) {
-                        view?.evaluateJavascript(injectionScript, null)
+                        view?.evaluateJavascript(tabInjectionScript, null)
                     }
                     if (url != null && url.startsWith("http") && url != "https://veil.local/lab") {
                         val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
@@ -1411,7 +1418,9 @@ fun BrowserScreen(
                             }
                         },
                         update = { view ->
-                            view.settings.userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(profile.userAgent)
+                            view.settings.userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(
+                                FingerprintScriptBuilder.profileForDesktopMode(profile, activeTab.desktopMode).userAgent,
+                            )
                             view.settings.useWideViewPort = true
                             view.settings.loadWithOverviewMode = true
                             view.settings.textZoom = activeTab.zoomPercent
@@ -1494,14 +1503,22 @@ fun BrowserScreen(
 
                 IconButton(
                     onClick = {
+                        // The user agent and the fingerprint script are fixed when a WebView is
+                        // created, so switching modes rebuilds this tab's WebView on the same URL.
                         val nextDesktop = !activeTab.desktopMode
-                        updateTab(activeTab.id) { it.copy(desktopMode = nextDesktop) }
-                        webViews[activeTab.id]?.let { wv ->
-                            wv.settings.useWideViewPort = true
-                            wv.settings.loadWithOverviewMode = true
-                            wv.settings.textZoom = activeTab.zoomPercent
-                            wv.reload()
+                        val tabId = activeTab.id
+                        val oldView = webViews.remove(tabId)
+                        val currentUrl = runCatching { oldView?.url }.getOrNull()
+                            ?.takeIf { it.startsWith("http") && it != "https://veil.local/lab" }
+                        updateTab(tabId) {
+                            it.copy(
+                                desktopMode = nextDesktop,
+                                url = currentUrl ?: it.url,
+                                isLoading = false,
+                                rendererRestartKey = it.rendererRestartKey + 1,
+                            )
                         }
+                        scheduleSafeDestroyWebView(oldView)
                     },
                     modifier = Modifier.testTag("browser_desktop_toggle_btn"),
                 ) {

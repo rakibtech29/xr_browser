@@ -101,6 +101,74 @@ object FingerprintScriptBuilder {
         }
     }
 
+    /**
+     * Profile a tab should present when its desktop toggle differs from the profile's own
+     * form factor. Mirrors what real browsers do for "Request desktop site": the same engine
+     * and version, with the platform part of the user agent swapped.
+     */
+    fun profileForDesktopMode(profile: BrowserProfile, desktopMode: Boolean): BrowserProfile {
+        if (desktopMode == profile.isDesktop) return profile
+        val ua = sanitizeUserAgent(profile.userAgent)
+        val chromeVersion = Regex("""(?:Chrome|CriOS)/([\d.]+)""").find(ua)?.groupValues?.getOrNull(1)
+        val safariVersion = Regex("""Version/([\d.]+)""").find(ua)?.groupValues?.getOrNull(1)
+        val firefoxVersion = Regex("""(?:Firefox|FxiOS)/([\d.]+)""").find(ua)?.groupValues?.getOrNull(1)
+        val isApple = ua.contains("iPhone") || ua.contains("iPad") || ua.contains("iPod") || ua.contains("Macintosh")
+        val isFirefox = ua.contains("Firefox/")
+
+        return if (desktopMode) {
+            when {
+                isApple && !ua.contains("CriOS/") -> profile.copy(
+                    userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+                        "(KHTML, like Gecko) Version/${safariVersion ?: "17.5"} Safari/605.1.15",
+                    platform = "MacIntel",
+                    osSummary = "macOS 10.15.7",
+                    isDesktop = true,
+                )
+                isFirefox -> profile.copy(
+                    userAgent = "Mozilla/5.0 (X11; Linux x86_64; rv:${firefoxVersion ?: "128.0"}) " +
+                        "Gecko/20100101 Firefox/${firefoxVersion ?: "128.0"}",
+                    platform = "Linux x86_64",
+                    osSummary = "Linux",
+                    isDesktop = true,
+                )
+                else -> profile.copy(
+                    userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                        "Chrome/${chromeVersion ?: "131.0.0.0"} Safari/537.36",
+                    platform = "Linux x86_64",
+                    osSummary = "Linux",
+                    isDesktop = true,
+                )
+            }
+        } else {
+            when {
+                isApple && chromeVersion == null -> profile.copy(
+                    userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 " +
+                        "(KHTML, like Gecko) Version/${safariVersion ?: "17.5"} Mobile/15E148 Safari/604.1",
+                    platform = "iPhone",
+                    osSummary = "iOS 17.5",
+                    touchPoints = 5,
+                    isDesktop = false,
+                )
+                isFirefox -> profile.copy(
+                    userAgent = "Mozilla/5.0 (Android 14; Mobile; rv:${firefoxVersion ?: "128.0"}) " +
+                        "Gecko/${firefoxVersion ?: "128.0"} Firefox/${firefoxVersion ?: "128.0"}",
+                    platform = "Linux armv8l",
+                    osSummary = "Android 14",
+                    touchPoints = 5,
+                    isDesktop = false,
+                )
+                else -> profile.copy(
+                    userAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                        "Chrome/${chromeVersion ?: "131.0.0.0"} Mobile Safari/537.36",
+                    platform = "Linux armv8l",
+                    osSummary = "Android 10",
+                    touchPoints = 5,
+                    isDesktop = false,
+                )
+            }
+        }
+    }
+
     fun buildInjectionScript(profile: BrowserProfile): String {
         val cleanUa = sanitizeUserAgent(profile.userAgent)
         val isChromium = isChromiumProfile(cleanUa, profile.browserSummary)
@@ -444,10 +512,52 @@ object FingerprintScriptBuilder {
                 $chromeRuntimeBlock
 
                 // Screen & DPR spoofing
-                defineProp(Screen.prototype, 'width', () => ${profile.screenWidth});
-                defineProp(Screen.prototype, 'height', () => ${profile.screenHeight});
-                defineProp(Screen.prototype, 'availWidth', () => ${profile.screenWidth});
-                defineProp(Screen.prototype, 'availHeight', () => ${(profile.screenHeight - if (profile.isDesktop) 40 else 48).coerceAtLeast(300)});
+                // A mobile profile must never report a screen larger than the real window.
+                // Sites such as m.facebook.com size the page from screen.availHeight (minus the
+                // iOS toolbar, 44px) and lock scrolling while a dialog is open, so an oversized
+                // spoofed height pushes the dialog's bottom buttons out of reach.
+                const xrClampScreen = ${!profile.isDesktop};
+                const xrSpoofW = ${profile.screenWidth};
+                const xrSpoofH = ${profile.screenHeight};
+                const xrChromeGap = ${if (profile.isDesktop) 40 else 48};
+                const xrRealDpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
+                let xrRealScreenW = 0;
+                let xrRealScreenH = 0;
+                try { xrRealScreenW = Math.round(screen.width) || 0; xrRealScreenH = Math.round(screen.height) || 0; } catch(e) {}
+                let xrMaxViewH = 0;
+                try { window.addEventListener('orientationchange', () => { xrMaxViewH = 0; }); } catch(e) {}
+                const xrViewHeight = () => {
+                    // outerHeight is the WebView's own height and does not depend on the page's
+                    // viewport meta tag. Older WebViews report it in physical pixels.
+                    let h = 0;
+                    try {
+                        const oh = window.outerHeight || 0;
+                        if (oh > 0) {
+                            h = (xrRealScreenH > 0 && oh > xrRealScreenH * 1.05) ? Math.round(oh / xrRealDpr) : Math.round(oh);
+                            if (xrRealScreenH > 0) h = Math.min(h, xrRealScreenH);
+                            if (h > xrMaxViewH) xrMaxViewH = h;
+                        }
+                    } catch(e) {}
+                    if (xrMaxViewH > 0) return xrMaxViewH;
+                    // No outerHeight yet: fall back to the layout viewport, never above the real screen.
+                    try {
+                        const ih = Math.round(window.innerHeight || 0);
+                        if (ih > 0) h = xrRealScreenH > 0 ? Math.min(ih, xrRealScreenH) : ih;
+                    } catch(e) {}
+                    return h;
+                };
+                const xrScreenWidth = () => (xrClampScreen && xrRealScreenW > 0) ? Math.min(xrSpoofW, xrRealScreenW) : xrSpoofW;
+                const xrScreenHeight = () => {
+                    if (!xrClampScreen) return xrSpoofH;
+                    const viewH = xrViewHeight();
+                    // availHeight = height - gap, and the page may subtract a 44px toolbar from it.
+                    if (viewH > 0) return Math.min(xrSpoofH, viewH + xrChromeGap + 44);
+                    return xrRealScreenH > 0 ? Math.min(xrSpoofH, xrRealScreenH) : xrSpoofH;
+                };
+                defineProp(Screen.prototype, 'width', () => xrScreenWidth());
+                defineProp(Screen.prototype, 'height', () => xrScreenHeight());
+                defineProp(Screen.prototype, 'availWidth', () => xrScreenWidth());
+                defineProp(Screen.prototype, 'availHeight', () => Math.max(300, xrScreenHeight() - xrChromeGap));
                 defineProp(Screen.prototype, 'colorDepth', () => 24);
                 defineProp(Screen.prototype, 'pixelDepth', () => 24);
                 defineProp(window, 'devicePixelRatio', () => ${profile.devicePixelRatio});
