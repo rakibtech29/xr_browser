@@ -178,8 +178,15 @@ object DeviceFingerprintJson {
         val width = obj.optInt("screenWidth", if (isDesktop) 1920 else 412).coerceIn(240, 7680)
         val height = obj.optInt("screenHeight", if (isDesktop) 1080 else 915).coerceIn(240, 4320)
         val dpr = obj.optDouble("devicePixelRatio", if (isDesktop) 1.0 else 3.0).toFloat().coerceIn(1f, 5f)
-        val cores = obj.optInt("hardwareConcurrency", 8).coerceIn(1, 128)
-        val memory = obj.optInt("deviceMemoryGb", obj.optInt("deviceMemory", 8)).coerceIn(1, 128)
+        val rawCores = obj.optInt("hardwareConcurrency", 8).coerceIn(2, 32)
+        val cores = if (rawCores > 2 && rawCores % 2 == 1) rawCores - 1 else rawCores
+        val rawMemory = obj.optInt("deviceMemoryGb", obj.optInt("deviceMemory", 8)).coerceIn(1, 128)
+        val memory = when {
+            rawMemory <= 1 -> 1
+            rawMemory <= 2 -> 2
+            rawMemory <= 4 -> 4
+            else -> 8
+        }
         val touch = obj.optInt("touchPoints", if (isDesktop) 0 else 5).coerceIn(0, 20)
         val score = obj.optInt("realismScore", 95).coerceIn(50, 100)
 

@@ -3,13 +3,110 @@ package com.rakibtech.xrbrowser.engine
 import com.rakibtech.xrbrowser.data.model.BrowserProfile
 import com.rakibtech.xrbrowser.data.model.ProxyConfig
 import com.rakibtech.xrbrowser.data.model.WebRtcMode
-import org.json.JSONObject
 
 object FingerprintScriptBuilder {
 
-    private fun jsString(value: String): String = JSONObject.quote(value)
+    private fun jsString(value: String): String = buildString(value.length + 2) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '\u2028' -> append("\\u2028")
+                '\u2029' -> append("\\u2029")
+                else -> if (ch.code < 0x20) {
+                    append("\\u%04x".format(ch.code))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        append('"')
+    }
+
+    fun normalizeDeviceMemoryGb(rawGb: Int): Int = when {
+        rawGb <= 1 -> 1
+        rawGb <= 2 -> 2
+        rawGb <= 4 -> 4
+        else -> 8
+    }
+
+    fun normalizeHardwareConcurrency(rawCores: Int): Int {
+        val clamped = rawCores.coerceIn(2, 32)
+        return if (clamped > 2 && clamped % 2 == 1) clamped - 1 else clamped
+    }
+
+    fun sanitizeUserAgent(rawUa: String): String = rawUa
+        .replace("; wv)", ")")
+        .replace("; wv;", ";")
+        .replace(Regex("""\s+Version/\d+(\.\d+)*\s+(?=Chrome/)"""), " ")
+
+    fun isChromiumProfile(userAgent: String, browserSummary: String): Boolean {
+        if (browserSummary.contains("Firefox", ignoreCase = true) ||
+            userAgent.contains("Firefox/", ignoreCase = true)
+        ) {
+            return false
+        }
+        if (browserSummary.contains("Safari", ignoreCase = true) &&
+            !userAgent.contains("Chrome/", ignoreCase = true) &&
+            !userAgent.contains("Edg/", ignoreCase = true) &&
+            !userAgent.contains("Chromium/", ignoreCase = true)
+        ) {
+            return false
+        }
+        return userAgent.contains("Chrome/", ignoreCase = true) ||
+            userAgent.contains("Edg/", ignoreCase = true) ||
+            userAgent.contains("Chromium/", ignoreCase = true) ||
+            browserSummary.contains("Chrome", ignoreCase = true) ||
+            browserSummary.contains("Edge", ignoreCase = true)
+    }
+
+    private fun extractChromeFullVersion(ua: String): String {
+        val edgeMatch = Regex("""Edg/([\d.]+)""").find(ua)?.groupValues?.getOrNull(1)
+        val chromeMatch = Regex("""Chrome/([\d.]+)""").find(ua)?.groupValues?.getOrNull(1)
+        return edgeMatch ?: chromeMatch ?: "134.0.0.0"
+    }
+
+    private fun extractChromeMajorVersion(ua: String): String =
+        extractChromeFullVersion(ua).substringBefore(".").ifBlank { "134" }
+
+    private fun resolveClientHintsPlatform(profile: BrowserProfile): String = when {
+        profile.osSummary.contains("Windows", ignoreCase = true) || profile.platform.contains("Win", ignoreCase = true) -> "Windows"
+        profile.osSummary.contains("macOS", ignoreCase = true) || profile.platform.contains("Mac", ignoreCase = true) -> "macOS"
+        profile.osSummary.contains("Android", ignoreCase = true) || profile.userAgent.contains("Android", ignoreCase = true) -> "Android"
+        profile.osSummary.contains("iOS", ignoreCase = true) || profile.osSummary.contains("iPadOS", ignoreCase = true) -> "iOS"
+        profile.osSummary.contains("Linux", ignoreCase = true) -> "Linux"
+        else -> if (profile.isDesktop) "Windows" else "Android"
+    }
+
+    private fun resolvePlatformVersion(profile: BrowserProfile): String {
+        val osNum = Regex("""(\d+(?:\.\d+)*)""").find(profile.osSummary)?.groupValues?.getOrNull(1)
+        val platform = resolveClientHintsPlatform(profile)
+        return when (platform) {
+            "Windows" -> if (osNum?.startsWith("11") == true) "15.0.0" else "10.0.0"
+            "macOS" -> (osNum ?: "15.3").let { if (it.count { ch -> ch == '.' } == 1) "$it.0" else it }
+            "Android" -> (osNum ?: "15").let {
+                when (it.count { ch -> ch == '.' }) {
+                    0 -> "$it.0.0"
+                    1 -> "$it.0"
+                    else -> it
+                }
+            }
+            else -> "6.5.0"
+        }
+    }
 
     fun buildInjectionScript(profile: BrowserProfile): String {
+        val cleanUa = sanitizeUserAgent(profile.userAgent)
+        val isChromium = isChromiumProfile(cleanUa, profile.browserSummary)
+        val isEdge = cleanUa.contains("Edg/", ignoreCase = true) || profile.browserSummary.contains("Edge", ignoreCase = true)
+        val safeCores = normalizeHardwareConcurrency(profile.hardwareConcurrency)
+        val safeMemoryGb = normalizeDeviceMemoryGb(profile.deviceMemoryGb)
         val primaryLang = profile.language.ifBlank { "en-US" }
         val baseLang = primaryLang.substringBefore("-")
         val langArray = if (baseLang != primaryLang) {
@@ -19,9 +116,162 @@ object FingerprintScriptBuilder {
         }
         val dntValue = if (profile.doNotTrack) "\"1\"" else "null"
         val vendor = when {
-            profile.browserSummary.contains("Safari", ignoreCase = true) -> "Apple Computer, Inc."
+            profile.browserSummary.contains("Safari", ignoreCase = true) && !isChromium -> "Apple Computer, Inc."
             profile.browserSummary.contains("Firefox", ignoreCase = true) -> ""
             else -> "Google Inc."
+        }
+        val chPlatform = resolveClientHintsPlatform(profile)
+        val chPlatformVersion = resolvePlatformVersion(profile)
+        val chFullVersion = extractChromeFullVersion(cleanUa)
+        val chMajorVersion = extractChromeMajorVersion(cleanUa)
+        val chArch = if (chPlatform == "Android") "arm" else if (profile.platform.contains("Mac", ignoreCase = true)) "arm" else "x86"
+        val chBitness = "64"
+        val chModel = if (chPlatform == "Android") {
+            Regex("""Android [^;)]+;\s*([^)]+)\)""").find(cleanUa)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val chBrandName = if (isEdge) "Microsoft Edge" else "Google Chrome"
+        val chBrandsJs = """
+            [
+                { brand: "Not(A:Brand", version: "99" },
+                { brand: ${jsString(chBrandName)}, version: ${jsString(chMajorVersion)} },
+                { brand: "Chromium", version: ${jsString(chMajorVersion)} }
+            ]
+        """.trimIndent()
+        val chFullVersionsJs = """
+            [
+                { brand: "Not(A:Brand", version: "99.0.0.0" },
+                { brand: ${jsString(chBrandName)}, version: ${jsString(chFullVersion)} },
+                { brand: "Chromium", version: ${jsString(chFullVersion)} }
+            ]
+        """.trimIndent()
+
+        val chromeRuntimeBlock = if (isChromium) {
+            """
+                // Realistic window.chrome object (prevents Android WebView "no-chrome" automation flag)
+                try {
+                    const existingChrome = (window.chrome && typeof window.chrome === 'object') ? window.chrome : {};
+                    const appObj = existingChrome.app || {
+                        isInstalled: false,
+                        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+                        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+                        getDetails: maskNative(function getDetails() { return null; }, 'getDetails'),
+                        getIsInstalled: maskNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
+                        runningState: maskNative(function runningState() { return 'cannot_run'; }, 'runningState')
+                    };
+                    const loadTimesFn = existingChrome.loadTimes || maskNative(function loadTimes() {
+                        const now = Date.now() / 1000;
+                        const navStart = (performance && performance.timing && performance.timing.navigationStart)
+                            ? performance.timing.navigationStart / 1000 : now;
+                        return {
+                            commitLoadTime: navStart,
+                            connectionInfo: 'h2',
+                            finishDocumentLoadTime: now,
+                            finishLoadTime: now,
+                            firstPaintAfterLoadTime: 0,
+                            firstPaintTime: navStart + 0.12,
+                            navigationType: 'Other',
+                            npnNegotiatedProtocol: 'h2',
+                            requestTime: navStart,
+                            startLoadTime: navStart,
+                            wasAlternateProtocolAvailable: false,
+                            wasFetchedViaSpdy: true,
+                            wasNpnNegotiated: true
+                        };
+                    }, 'loadTimes');
+                    const csiFn = existingChrome.csi || maskNative(function csi() {
+                        const navStart = (performance && performance.timing && performance.timing.navigationStart)
+                            ? performance.timing.navigationStart : Date.now();
+                        return {
+                            onloadT: Date.now(),
+                            pageT: Math.max(1, Date.now() - navStart),
+                            startE: navStart,
+                            tran: 15
+                        };
+                    }, 'csi');
+                    const runtimeObj = existingChrome.runtime || {
+                        OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
+                        OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
+                        PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+                        PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+                        PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+                        RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' },
+                        connect: maskNative(function connect() { throw new TypeError('Error in invocation of runtime.connect(): No extension id.'); }, 'connect'),
+                        sendMessage: maskNative(function sendMessage() { throw new TypeError('Error in invocation of runtime.sendMessage(): No extension id.'); }, 'sendMessage'),
+                        id: undefined
+                    };
+                    const chromeObj = Object.assign({}, existingChrome, {
+                        app: appObj,
+                        csi: csiFn,
+                        loadTimes: loadTimesFn,
+                        runtime: runtimeObj
+                    });
+                    Object.defineProperty(window, 'chrome', {
+                        value: chromeObj,
+                        writable: false,
+                        enumerable: true,
+                        configurable: true
+                    });
+                } catch(e) {}
+
+                // Client Hints alignment (navigator.userAgentData)
+                try {
+                    const brands = $chBrandsJs;
+                    const fullVersionList = $chFullVersionsJs;
+                    const uaDataObj = {
+                        brands: brands,
+                        mobile: ${!profile.isDesktop},
+                        platform: ${jsString(chPlatform)},
+                        getHighEntropyValues: maskNative(function getHighEntropyValues(hints) {
+                            const out = {
+                                brands: brands,
+                                mobile: ${!profile.isDesktop},
+                                platform: ${jsString(chPlatform)}
+                            };
+                            if (Array.isArray(hints)) {
+                                if (hints.includes('architecture')) out.architecture = ${jsString(chArch)};
+                                if (hints.includes('bitness')) out.bitness = ${jsString(chBitness)};
+                                if (hints.includes('model')) out.model = ${jsString(chModel)};
+                                if (hints.includes('platformVersion')) out.platformVersion = ${jsString(chPlatformVersion)};
+                                if (hints.includes('uaFullVersion')) out.uaFullVersion = ${jsString(chFullVersion)};
+                                if (hints.includes('fullVersionList')) out.fullVersionList = fullVersionList;
+                                if (hints.includes('wow64')) out.wow64 = false;
+                                if (hints.includes('formFactors')) out.formFactors = [${jsString(if (profile.isDesktop) "Desktop" else "Mobile")}];
+                            }
+                            return Promise.resolve(out);
+                        }, 'getHighEntropyValues'),
+                        toJSON: maskNative(function toJSON() {
+                            return {
+                                brands: brands,
+                                mobile: ${!profile.isDesktop},
+                                platform: ${jsString(chPlatform)}
+                            };
+                        }, 'toJSON')
+                    };
+                    defineProp(Navigator.prototype, 'userAgentData', () => uaDataObj);
+                } catch(e) {}
+            """.trimIndent()
+        } else {
+            """
+                // Non-Chromium profile (Safari / Firefox): ensure window.chrome & userAgentData are absent
+                try {
+                    if ('chrome' in window) {
+                        Object.defineProperty(window, 'chrome', { get: () => undefined, configurable: true, enumerable: false });
+                    }
+                } catch(e) {}
+                try {
+                    Object.defineProperty(Navigator.prototype, 'userAgentData', { get: () => undefined, configurable: true, enumerable: false });
+                } catch(e) {}
+            """.trimIndent()
+        }
+
+        val deviceMemoryBlock = if (isChromium) {
+            // W3C Device Memory spec: Chromium strictly caps & buckets deviceMemory to {0.25, 0.5, 1, 2, 4, 8}
+            "defineProp(Navigator.prototype, 'deviceMemory', () => $safeMemoryGb);"
+        } else {
+            // Neither Safari nor Firefox implements navigator.deviceMemory
+            "try { Object.defineProperty(Navigator.prototype, 'deviceMemory', { get: maskNative(() => undefined, 'get deviceMemory'), configurable: true, enumerable: false }); } catch(e) {}"
         }
 
         val webRtcBlock = when (profile.webRtcMode) {
@@ -77,6 +327,7 @@ object FingerprintScriptBuilder {
                 try {
                     const cSeed = ${profile.canvasNoiseSeed % 997};
                     const applyNoise = (data, w, h) => {
+                        if (!data || !data.length || !w || !h || w <= 0 || h <= 0) return;
                         const step = Math.max(4, Math.floor((w * h) / 64) * 4);
                         for (let i = 0; i < data.length; i += step) {
                             const delta = ((i + cSeed) % 3) - 1;
@@ -138,24 +389,59 @@ object FingerprintScriptBuilder {
                     canvasHashSeed: ${jsString(profile.shortCanvasHash)}
                 };
 
+                const nativeStringMap = new WeakMap();
+                const origFnToString = Function.prototype.toString;
+                const maskNative = (fn, name) => {
+                    try {
+                        nativeStringMap.set(fn, 'function ' + (name || fn.name || '') + '() { [native code] }');
+                    } catch(e) {}
+                    return fn;
+                };
+                try {
+                    const wrappedToString = function toString() {
+                        if (nativeStringMap.has(this)) return nativeStringMap.get(this);
+                        return origFnToString.call(this);
+                    };
+                    nativeStringMap.set(wrappedToString, 'function toString() { [native code] }');
+                    Object.defineProperty(Function.prototype, 'toString', {
+                        value: wrappedToString,
+                        writable: true,
+                        configurable: true,
+                        enumerable: false
+                    });
+                } catch(e) {}
+
                 const defineProp = (obj, prop, getter) => {
                     try {
-                        Object.defineProperty(obj, prop, { get: getter, configurable: true, enumerable: true });
+                        const wrappedGetter = maskNative(getter, 'get ' + prop);
+                        Object.defineProperty(obj, prop, { get: wrappedGetter, configurable: true, enumerable: true });
                     } catch(e) {}
                 };
 
-                // Navigator spoofing
-                defineProp(Navigator.prototype, 'userAgent', () => ${jsString(profile.userAgent)});
-                defineProp(Navigator.prototype, 'appVersion', () => ${jsString(profile.userAgent.removePrefix("Mozilla/"))});
+                // Navigator spoofing (W3C-valid hardware ranges + browser consistency)
+                defineProp(Navigator.prototype, 'userAgent', () => ${jsString(cleanUa)});
+                defineProp(Navigator.prototype, 'appVersion', () => ${jsString(cleanUa.removePrefix("Mozilla/"))});
                 defineProp(Navigator.prototype, 'platform', () => ${jsString(profile.platform)});
                 defineProp(Navigator.prototype, 'vendor', () => ${jsString(vendor)});
-                defineProp(Navigator.prototype, 'hardwareConcurrency', () => ${profile.hardwareConcurrency});
-                defineProp(Navigator.prototype, 'deviceMemory', () => ${profile.deviceMemoryGb});
+                defineProp(Navigator.prototype, 'hardwareConcurrency', () => $safeCores);
+                $deviceMemoryBlock
                 defineProp(Navigator.prototype, 'maxTouchPoints', () => ${profile.touchPoints});
                 defineProp(Navigator.prototype, 'language', () => ${jsString(primaryLang)});
                 defineProp(Navigator.prototype, 'languages', () => Object.freeze($langArray));
                 defineProp(Navigator.prototype, 'doNotTrack', () => $dntValue);
                 defineProp(Navigator.prototype, 'webdriver', () => false);
+                defineProp(Navigator.prototype, 'pdfViewerEnabled', () => ${profile.isDesktop});
+
+                // Strip common automation globals if present
+                try {
+                    for (const k of Object.keys(window)) {
+                        if (k.startsWith('cdc_') || k.startsWith('${'$'}cdc_')) {
+                            try { delete window[k]; } catch(e) {}
+                        }
+                    }
+                } catch(e) {}
+
+                $chromeRuntimeBlock
 
                 // Screen & DPR spoofing
                 defineProp(Screen.prototype, 'width', () => ${profile.screenWidth});
@@ -170,11 +456,11 @@ object FingerprintScriptBuilder {
                 const patchWebGL = (ctx) => {
                     if (!ctx || !ctx.prototype || !ctx.prototype.getParameter) return;
                     const orig = ctx.prototype.getParameter;
-                    ctx.prototype.getParameter = function(param) {
+                    ctx.prototype.getParameter = maskNative(function getParameter(param) {
                         if (param === 37445) return ${jsString(profile.webglVendor)};
                         if (param === 37446) return ${jsString(profile.webglRenderer)};
                         return orig.call(this, param);
-                    };
+                    }, 'getParameter');
                 };
                 try { patchWebGL(window.WebGLRenderingContext); } catch(e) {}
                 try { patchWebGL(window.WebGL2RenderingContext); } catch(e) {}
@@ -182,11 +468,11 @@ object FingerprintScriptBuilder {
                 // Timezone spoofing
                 try {
                     const origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
-                    Intl.DateTimeFormat.prototype.resolvedOptions = function() {
+                    Intl.DateTimeFormat.prototype.resolvedOptions = maskNative(function resolvedOptions() {
                         const res = origResolved.call(this);
                         res.timeZone = ${jsString(profile.timezone)};
                         return res;
-                    };
+                    }, 'resolvedOptions');
                 } catch(e) {}
 
                 $canvasNoiseBlock
@@ -395,10 +681,18 @@ object FingerprintScriptBuilder {
   document.getElementById('rtc-summary').textContent =
     'webdriver: ' + navigator.webdriver + ' • WebRTC: ' + rtcState;
 
+  const memText = (typeof navigator.deviceMemory === 'number')
+    ? navigator.deviceMemory + ' GB RAM (W3C capped)'
+    : 'Hidden (Safari/Firefox)';
+  const chromeObjState = (typeof window.chrome === 'object' && window.chrome !== null)
+    ? 'Present (runtime + csi + loadTimes)'
+    : 'Absent (expected for non-Chrome)';
+
   const probes = [
     ['User Agent', navigator.userAgent, 'Spoofed'],
     ['Platform & Touch', navigator.platform + ' • ' + navigator.maxTouchPoints + ' touch pts', 'Matched'],
-    ['CPU & Memory', navigator.hardwareConcurrency + ' cores • ' + navigator.deviceMemory + ' GB RAM', 'Spoofed'],
+    ['CPU & Memory', navigator.hardwareConcurrency + ' cores • ' + memText, 'Valid'],
+    ['Chrome Object', chromeObjState, (typeof window.chrome === 'object' && window.chrome !== null) ? 'Ready' : 'Hidden'],
     ['Screen & DPR', screen.width + '×' + screen.height + ' @' + window.devicePixelRatio + 'x (24-bit)', 'Spoofed'],
     ['WebGL GPU', readWebGL(), 'Spoofed'],
     ['Canvas 2D Hash', readCanvasHash() + ' (seed ' + (window.__veilMeta?.canvasHashSeed || '') + ')', ${if (profile.canvasNoiseEnabled) "'Noised'" else "'Clean'"}],

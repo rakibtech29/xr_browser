@@ -1,14 +1,19 @@
 package com.rakibtech.xrbrowser.ui.screens
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.HapticFeedbackConstants
 import android.view.ViewGroup
 import android.net.http.SslError
 import android.webkit.ConsoleMessage
@@ -16,6 +21,7 @@ import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -72,6 +78,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -83,6 +90,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -119,6 +127,7 @@ import com.rakibtech.xrbrowser.ui.theme.ProfileAccentColors
 import com.rakibtech.xrbrowser.ui.theme.SignalAmber
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -172,13 +181,15 @@ fun BrowserScreen(
     var addressText by remember(profile.id) { mutableStateOf(activeTab.url) }
     var showInspectorSheet by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
-    var noticeBanner by remember { mutableStateOf<String?>(null) }
+    var activeContextMenuTarget by remember { mutableStateOf<WebContextMenuTarget?>(null) }
+    var noticeBanner by remember { mutableStateOf<BrowserBanner?>(null) }
     var lastBridgeError by remember(profile.id, proxy?.id, proxy?.type) { mutableStateOf<String?>(null) }
     var lastFrameFailed by remember(profile.id) { mutableStateOf(false) }
     var proxySessionToken by remember(profile.id) { mutableStateOf<Long?>(null) }
     var sessionReady by remember(profile.id, proxy?.id, proxy?.type) { mutableStateOf(false) }
     val consoleLogThrottle = remember(profile.id) { mutableMapOf<String, Long>() }
-    val shouldBlockPopups = settings.blockPopups
+    val stagingWebViews = remember(profile.id) { mutableListOf<WebView>() }
+    val latestBlockPopups by rememberUpdatedState(settings.blockPopups)
 
     val injectionScript = remember(
         profile.id,
@@ -194,11 +205,97 @@ fun BrowserScreen(
         FingerprintScriptBuilder.buildInjectionScript(profile)
     }
 
-    fun showTransientBanner(msg: String) {
-        noticeBanner = msg
+    fun showActionBanner(banner: BrowserBanner, autoDismissMs: Long = 5500L) {
+        noticeBanner = banner
         scope.launch {
-            delay(2800)
-            if (noticeBanner == msg) noticeBanner = null
+            delay(autoDismissMs)
+            if (noticeBanner === banner) noticeBanner = null
+        }
+    }
+
+    fun showTransientBanner(msg: String) {
+        showActionBanner(BrowserBanner(message = msg), autoDismissMs = 2800L)
+    }
+
+    fun copyToClipboard(label: String, value: String) {
+        runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+            showTransientBanner(label)
+        }.onFailure {
+            showTransientBanner("Could not copy to clipboard")
+        }
+    }
+
+    fun shareUrl(url: String) {
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, url)
+            }
+            context.startActivity(Intent.createChooser(sendIntent, "Share link"))
+        }.onFailure {
+            showTransientBanner("No app available to share")
+        }
+    }
+
+    fun launchExternalUri(uriString: String) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uriString)))
+        }.onFailure {
+            showTransientBanner("No app found to open this link")
+        }
+    }
+
+    fun enqueueDownload(
+        url: String,
+        userAgent: String? = null,
+        contentDisposition: String? = null,
+        mimeType: String? = null,
+    ) {
+        if (!isHttpUrl(url)) {
+            showTransientBanner("Only HTTP/HTTPS downloads are supported")
+            return
+        }
+        runCatching {
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                .ifBlank { "download_${System.currentTimeMillis()}" }
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setTitle(fileName)
+                setDescription("Downloading via XR Browser")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                if (!mimeType.isNullOrBlank()) {
+                    setMimeType(mimeType)
+                }
+                addRequestHeader("User-Agent", userAgent ?: profile.userAgent)
+                runCatching { CookieManager.getInstance().getCookie(url) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { addRequestHeader("Cookie", it) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                } else {
+                    setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName)
+                }
+            }
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            ConnectionLogStore.info(
+                category = LogCategory.BROWSER,
+                title = "Download queued: $fileName",
+                detail = url,
+                targetHost = runCatching { Uri.parse(url).host }.getOrNull(),
+                profileName = profile.name,
+            )
+            showTransientBanner("Downloading $fileName")
+        }.onFailure { err ->
+            ConnectionLogStore.error(
+                category = LogCategory.BROWSER,
+                title = "Download failed",
+                detail = err.message ?: "Unable to queue download",
+                profileName = profile.name,
+            )
+            showTransientBanner("Download failed: ${err.message ?: "error"}")
         }
     }
 
@@ -227,7 +324,7 @@ fun BrowserScreen(
         val index = tabs.indexOfFirst { it.id == tabId }
         if (index < 0) return
         val removed = webViews.remove(tabId)
-        safeDestroyWebView(removed)
+        scheduleSafeDestroyWebView(removed)
 
         if (tabs.size == 1) {
             val fresh = BrowserTab(
@@ -247,28 +344,108 @@ fun BrowserScreen(
         }
     }
 
-    fun openNewTab(rawUrl: String) {
-        if (tabs.size >= MAX_BROWSER_TABS) {
-            showTransientBanner("Maximum $MAX_BROWSER_TABS tabs reached")
-            return
-        }
-        val target = normalizeUrlOrSearch(rawUrl)
-        val newTab = BrowserTab(
-            title = if (target == VeilUrls.LAB_URL) "Fingerprint Lab" else "New Tab",
-            url = target,
-            desktopMode = profile.isDesktop,
+    var openNewTabImpl: ((String, Boolean) -> Unit)? = null
+
+    fun openNewTab(rawUrl: String, inBackground: Boolean = false) {
+        openNewTabImpl?.invoke(rawUrl, inBackground)
+    }
+
+    fun showBlockedPopupBanner(url: String) {
+        val host = displayHostForUrl(url)
+        ConnectionLogStore.warn(
+            category = LogCategory.BROWSER,
+            title = "Pop-up blocked: $host",
+            detail = url,
+            targetHost = host,
+            profileName = profile.name,
         )
-        tabs.add(newTab)
-        activeTabId = newTab.id
-        addressText = target
-        showTabSwitcher = false
+        showActionBanner(
+            BrowserBanner(
+                message = "Pop-up blocked: $host",
+                actionLabel = "Open",
+                onAction = {
+                    noticeBanner = null
+                    openNewTab(url, inBackground = false)
+                },
+                secondaryActionLabel = "BG Tab",
+                onSecondaryAction = {
+                    noticeBanner = null
+                    openNewTab(url, inBackground = true)
+                },
+            ),
+            autoDismissMs = 7000L,
+        )
+    }
+
+    fun captureBlockedPopupUrl(
+        ctx: Context,
+        transport: WebView.WebViewTransport,
+        resultMsg: Message,
+    ) {
+        val handled = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        lateinit var staging: WebView
+
+        fun cleanupStaging() {
+            mainHandler.post {
+                if (stagingWebViews.remove(staging)) {
+                    scheduleSafeDestroyWebView(staging, delayMs = 250L)
+                }
+            }
+        }
+
+        staging = WebView(ctx).apply {
+            val stagingView = this
+            stagingView.settings.javaScriptEnabled = true
+            stagingView.settings.domStorageEnabled = false
+            stagingView.settings.javaScriptCanOpenWindowsAutomatically = false
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val url = request?.url?.toString() ?: return true
+                    if (isOpenableWebUrl(url) && handled.compareAndSet(false, true)) {
+                        view?.stopLoading()
+                        showBlockedPopupBanner(url)
+                        cleanupStaging()
+                    }
+                    return true
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (isOpenableWebUrl(url) && handled.compareAndSet(false, true)) {
+                        view?.stopLoading()
+                        showBlockedPopupBanner(url!!)
+                        cleanupStaging()
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    cleanupStaging()
+                    return true
+                }
+            }
+        }
+        stagingWebViews.add(staging)
+        transport.webView = staging
+        resultMsg.sendToTarget()
+        mainHandler.postDelayed({
+            if (handled.compareAndSet(false, true)) {
+                cleanupStaging()
+                showTransientBanner("Blocked unsolicited pop-up")
+            }
+        }, 4000L)
     }
 
     fun closeOtherTabs() {
         val keep = activeTabId
         val toRemove = tabs.filter { it.id != keep }.map { it.id }
         toRemove.forEach { id ->
-            safeDestroyWebView(webViews.remove(id))
+            scheduleSafeDestroyWebView(webViews.remove(id))
         }
         tabs.removeAll { it.id != keep }
     }
@@ -299,6 +476,8 @@ fun BrowserScreen(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            isLongClickable = true
+            isHapticFeedbackEnabled = true
             webView.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -308,10 +487,74 @@ fun BrowserScreen(
                 loadWithOverviewMode = desktopMode
                 builtInZoomControls = true
                 displayZoomControls = false
-                userAgentString = profile.userAgent
+                userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(profile.userAgent)
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setSupportMultipleWindows(true)
-                javaScriptCanOpenWindowsAutomatically = !shouldBlockPopups
+                // Always deliver window.open/target=_blank to onCreateWindow so our popup policy handles & offers Open/BG buttons
+                javaScriptCanOpenWindowsAutomatically = true
+            }
+
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                enqueueDownload(
+                    url = url,
+                    userAgent = userAgent,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimetype,
+                )
+            }
+
+            setOnLongClickListener { v ->
+                val wv = v as? WebView ?: return@setOnLongClickListener false
+                val hit = wv.hitTestResult
+                val hitType = hit.type
+                val hitExtra = hit.extra
+                when (hitType) {
+                    WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                    WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
+                    WebView.HitTestResult.IMAGE_TYPE,
+                    -> {
+                        val resultHandler = Handler(Looper.getMainLooper()) { resultMsg ->
+                            val data = resultMsg.data
+                            val hrefUrl = data.getString("url")
+                            val imageSrc = data.getString("src")
+                            val nodeTitle = data.getString("title")
+                            val resolved = resolveContextMenuTarget(
+                                hitType = hitType,
+                                hitExtra = hitExtra,
+                                hrefUrl = hrefUrl,
+                                imageSrc = imageSrc,
+                                title = nodeTitle,
+                            )
+                            if (resolved != null) {
+                                wv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                activeContextMenuTarget = resolved
+                            }
+                            true
+                        }
+                        wv.requestFocusNodeHref(Message.obtain(resultHandler))
+                        true
+                    }
+                    WebView.HitTestResult.EMAIL_TYPE,
+                    WebView.HitTestResult.PHONE_TYPE,
+                    WebView.HitTestResult.GEO_TYPE,
+                    -> {
+                        val resolved = resolveContextMenuTarget(
+                            hitType = hitType,
+                            hitExtra = hitExtra,
+                            hrefUrl = null,
+                            imageSrc = null,
+                            title = null,
+                        )
+                        if (resolved != null) {
+                            wv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            activeContextMenuTarget = resolved
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
             }
 
             runCatching {
@@ -374,8 +617,13 @@ fun BrowserScreen(
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     lastFrameFailed = false
-                    val displayUrl = if (url == "https://veil.local/lab" || url == null) VeilUrls.LAB_URL else url
+                    val isBlank = url.isNullOrBlank() || url == "about:blank"
                     updateTab(tabId) {
+                        val displayUrl = when {
+                            url == "https://veil.local/lab" -> VeilUrls.LAB_URL
+                            isBlank -> it.url.ifBlank { "" }
+                            else -> url
+                        }
                         it.copy(
                             isLoading = true,
                             url = displayUrl,
@@ -392,7 +640,8 @@ fun BrowserScreen(
                     super.onPageFinished(view, url)
                     if (!lastFrameFailed && url != null && url.startsWith("http")) {
                         lastBridgeError = null
-                        if (noticeBanner?.startsWith("Proxy ") == true || noticeBanner?.startsWith("Load error:") == true) {
+                        val currentMsg = noticeBanner?.message.orEmpty()
+                        if (currentMsg.startsWith("Proxy ") || currentMsg.startsWith("Load error:")) {
                             noticeBanner = null
                         }
                     }
@@ -440,7 +689,7 @@ fun BrowserScreen(
                         } else {
                             "Load error: $desc"
                         }
-                        noticeBanner = hint
+                        noticeBanner = BrowserBanner(message = hint)
                         updateTab(tabId) { it.copy(isLoading = false) }
                     } else if (desc.contains("PROXY", ignoreCase = true) || desc.contains("TUNNEL", ignoreCase = true)) {
                         ConnectionLogStore.warn(
@@ -529,22 +778,25 @@ fun BrowserScreen(
                     view: WebView?,
                     detail: RenderProcessGoneDetail?,
                 ): Boolean {
+                    val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail != null) {
+                        detail.didCrash()
+                    } else {
+                        true
+                    }
                     ConnectionLogStore.error(
                         category = LogCategory.BROWSER,
-                        title = "WebView renderer crashed",
-                        detail = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail != null) {
-                            "didCrash=${detail.didCrash()}"
+                        title = if (didCrash) "WebView renderer crashed" else "WebView renderer terminated by OS",
+                        detail = if (didCrash) {
+                            "didCrash=true — tap Reload Tab to recover"
                         } else {
-                            "Renderer process terminated"
+                            "didCrash=false (low memory / SIGKILL) — tap Reload Tab to recover"
                         },
                         profileName = profile.name,
                     )
                     webViews.remove(tabId)
                     updateTab(tabId) { it.copy(isLoading = false, rendererCrashed = true) }
-                    runCatching {
-                        (view?.parent as? ViewGroup)?.removeView(view)
-                        view?.destroy()
-                    }
+                    // Defer destruction outside the WebView callback to avoid aborting Chromium IPC
+                    scheduleSafeDestroyWebView(view, delayMs = 100L)
                     return true
                 }
             }
@@ -611,17 +863,22 @@ fun BrowserScreen(
                     isUserGesture: Boolean,
                     resultMsg: Message?,
                 ): Boolean {
-                    if (!isUserGesture && settings.blockPopups) {
-                        showTransientBanner("Blocked unsolicited pop-up")
-                        return false
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    if (!isUserGesture && latestBlockPopups) {
+                        val hitUrl = view?.hitTestResult?.extra?.takeIf { isOpenableWebUrl(it) }
+                        if (hitUrl != null) {
+                            showBlockedPopupBanner(hitUrl)
+                            return false
+                        }
+                        captureBlockedPopupUrl(ctx, transport, resultMsg)
+                        return true
                     }
                     if (tabs.size >= MAX_BROWSER_TABS) {
                         showTransientBanner("Tab limit reached ($MAX_BROWSER_TABS)")
                         return false
                     }
-                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val popupTab = BrowserTab(
-                        title = "New Window",
+                        title = if (isDialog) "New Window" else "New Tab",
                         url = "",
                         desktopMode = desktopMode,
                         isLoading = true,
@@ -632,11 +889,19 @@ fun BrowserScreen(
                         desktopMode = desktopMode,
                         startTarget = null,
                     )
+                    popupWebView.resumeTimers()
+                    popupWebView.onResume()
                     webViews[popupTab.id] = popupWebView
                     tabs.add(popupTab)
                     activeTabId = popupTab.id
                     transport.webView = popupWebView
                     resultMsg.sendToTarget()
+                    ConnectionLogStore.info(
+                        category = LogCategory.BROWSER,
+                        title = if (isDialog) "New window opened by site" else "New tab opened by site",
+                        detail = if (isUserGesture) "User-initiated link/window" else "Auto/redirect (pop-ups allowed)",
+                        profileName = profile.name,
+                    )
                     return true
                 }
 
@@ -652,20 +917,71 @@ fun BrowserScreen(
         }
     }
 
+    openNewTabImpl = { rawUrl, inBackground ->
+        if (tabs.size >= MAX_BROWSER_TABS) {
+            showTransientBanner("Maximum $MAX_BROWSER_TABS tabs reached")
+        } else {
+            val target = normalizeUrlOrSearch(rawUrl)
+            val newTab = BrowserTab(
+                title = if (target == VeilUrls.LAB_URL) "Fingerprint Lab" else displayHostForUrl(target),
+                url = target,
+                isLoading = target != VeilUrls.LAB_URL,
+                desktopMode = profile.isDesktop,
+            )
+            if (inBackground) {
+                val bgWebView = createStealthWebView(
+                    ctx = context,
+                    tabId = newTab.id,
+                    desktopMode = profile.isDesktop,
+                    startTarget = target,
+                )
+                bgWebView.resumeTimers()
+                bgWebView.onResume()
+                webViews[newTab.id] = bgWebView
+                tabs.add(newTab)
+                ConnectionLogStore.info(
+                    category = LogCategory.BROWSER,
+                    title = "Background tab opened: ${newTab.displayHost}",
+                    detail = target,
+                    targetHost = newTab.displayHost,
+                    profileName = profile.name,
+                )
+                showActionBanner(
+                    BrowserBanner(
+                        message = "Opened in background · ${newTab.displayHost}",
+                        actionLabel = "Switch",
+                        onAction = {
+                            activeTabId = newTab.id
+                            noticeBanner = null
+                        },
+                    ),
+                    autoDismissMs = 5500L,
+                )
+            } else {
+                tabs.add(newTab)
+                activeTabId = newTab.id
+                addressText = target
+                showTabSwitcher = false
+            }
+        }
+    }
+
     LaunchedEffect(activeTab.id, activeTab.url) {
         if (activeTab.url.isNotBlank()) {
             addressText = activeTab.url
         }
     }
 
-    LaunchedEffect(activeTab.id, tabs.size) {
+    LaunchedEffect(activeTab.id, tabs.size, tabs.count { it.isLoading }) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             webViews.forEach { (id, wv) ->
+                val tabLoading = tabs.firstOrNull { it.id == id }?.isLoading == true
                 runCatching {
-                    if (id == activeTab.id) {
-                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                    if (id == activeTab.id || tabLoading) {
+                        // Never mark the shared WebView renderer as WAIVED while active or loading
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                     } else {
-                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
                     }
                 }
             }
@@ -695,13 +1011,15 @@ fun BrowserScreen(
                 mainExecutor.execute {
                     lastBridgeError = errMsg
                     if (proxy != null) {
-                        noticeBanner = "Proxy (${proxy.type.label} ${proxy.host}:${proxy.port}): $errMsg"
+                        noticeBanner = BrowserBanner(
+                            message = "Proxy (${proxy.type.label} ${proxy.host}:${proxy.port}): $errMsg",
+                        )
                     }
                 }
             },
         ) { result ->
             if (proxy != null && !result.applied) {
-                noticeBanner = result.message
+                noticeBanner = BrowserBanner(message = result.message)
             } else if (proxy != null) {
                 showTransientBanner("Proxy bridge ready: ${proxy.type.label} ${proxy.host}:${proxy.port}")
             }
@@ -719,8 +1037,9 @@ fun BrowserScreen(
                 }
             }
             WebViewProxyManager.clearProxy(mainExecutor, expectedToken = proxySessionToken)
-            val viewsToDestroy = webViews.values.toList()
+            val viewsToDestroy = webViews.values.toList() + stagingWebViews.toList()
             webViews.clear()
+            stagingWebViews.clear()
             // Defer destruction to next main-loop tick so AndroidView finishes detaching first
             Handler(Looper.getMainLooper()).post {
                 viewsToDestroy.forEach { safeDestroyWebView(it) }
@@ -731,6 +1050,7 @@ fun BrowserScreen(
     BackHandler {
         val currentWv = webViews[activeTab.id]
         when {
+            activeContextMenuTarget != null -> activeContextMenuTarget = null
             showTabSwitcher -> showTabSwitcher = false
             showInspectorSheet -> showInspectorSheet = false
             currentWv != null && currentWv.canGoBack() -> currentWv.goBack()
@@ -842,7 +1162,7 @@ fun BrowserScreen(
             )
         }
 
-        noticeBanner?.let { msg ->
+        noticeBanner?.let { banner ->
             Surface(
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier.fillMaxWidth(),
@@ -854,13 +1174,41 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = msg,
+                        text = banner.message,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .weight(1f)
                             .padding(vertical = 4.dp),
                     )
+                    if (banner.actionLabel != null && banner.onAction != null) {
+                        TextButton(
+                            onClick = banner.onAction,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("banner_primary_action_btn"),
+                        ) {
+                            Text(
+                                text = banner.actionLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ElectricMint,
+                            )
+                        }
+                    }
+                    if (banner.secondaryActionLabel != null && banner.onSecondaryAction != null) {
+                        TextButton(
+                            onClick = banner.onSecondaryAction,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("banner_secondary_action_btn"),
+                        ) {
+                            Text(
+                                text = banner.secondaryActionLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CyberCyan,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { noticeBanner = null },
                         modifier = Modifier.testTag("dismiss_notice_banner_btn"),
@@ -951,15 +1299,18 @@ fun BrowserScreen(
                             }
                         },
                         update = { view ->
-                            view.settings.userAgentString = profile.userAgent
+                            view.settings.userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(profile.userAgent)
                             view.settings.useWideViewPort = activeTab.desktopMode
                             view.settings.loadWithOverviewMode = activeTab.desktopMode
-                            view.settings.javaScriptCanOpenWindowsAutomatically = !settings.blockPopups
+                            view.settings.javaScriptCanOpenWindowsAutomatically = true
                         },
                         onRelease = { view ->
-                            // Detach only when switching tabs; actual destroy runs on tab close / screen exit
+                            // Detach only when switching tabs; keep loading background tabs active
                             runCatching {
-                                view.onPause()
+                                val stillLoading = tabs.firstOrNull { webViews[it.id] === view }?.isLoading == true
+                                if (!stillLoading) {
+                                    view.onPause()
+                                }
                                 (view.parent as? ViewGroup)?.removeView(view)
                             }
                         },
@@ -1122,6 +1473,44 @@ fun BrowserScreen(
                 onEditProfile = {
                     showInspectorSheet = false
                     onEditProfile(profile.id)
+                },
+            )
+        }
+    }
+
+    activeContextMenuTarget?.let { target ->
+        ModalBottomSheet(
+            onDismissRequest = { activeContextMenuTarget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            BrowserContextMenuSheet(
+                target = target,
+                accentColor = accent,
+                canOpenMoreTabs = tabs.size < MAX_BROWSER_TABS,
+                onOpenInNewTab = { url ->
+                    activeContextMenuTarget = null
+                    openNewTab(url, inBackground = false)
+                },
+                onOpenInBackgroundTab = { url ->
+                    activeContextMenuTarget = null
+                    openNewTab(url, inBackground = true)
+                },
+                onCopyText = { label, value ->
+                    activeContextMenuTarget = null
+                    copyToClipboard(label, value)
+                },
+                onShareUrl = { url ->
+                    activeContextMenuTarget = null
+                    shareUrl(url)
+                },
+                onDownloadUrl = { url ->
+                    activeContextMenuTarget = null
+                    enqueueDownload(url = url)
+                },
+                onLaunchExternal = { uriString ->
+                    activeContextMenuTarget = null
+                    launchExternalUri(uriString)
                 },
             )
         }

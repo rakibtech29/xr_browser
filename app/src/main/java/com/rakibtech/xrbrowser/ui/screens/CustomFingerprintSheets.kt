@@ -389,8 +389,13 @@ private fun ManualFingerprintForm(
                         screenWidth = widthText.toIntOrNull()?.coerceIn(240, 7680) ?: 412,
                         screenHeight = heightText.toIntOrNull()?.coerceIn(240, 4320) ?: 915,
                         devicePixelRatio = dprText.toFloatOrNull()?.coerceIn(1f, 5f) ?: 3f,
-                        hardwareConcurrency = coresText.toIntOrNull()?.coerceIn(1, 128) ?: 8,
-                        deviceMemoryGb = memoryText.toIntOrNull()?.coerceIn(1, 128) ?: 8,
+                        hardwareConcurrency = (coresText.toIntOrNull()?.coerceIn(2, 32) ?: 8).let { if (it > 2 && it % 2 == 1) it - 1 else it },
+                        deviceMemoryGb = when (val raw = memoryText.toIntOrNull() ?: 8) {
+                            in Int.MIN_VALUE..1 -> 1
+                            2 -> 2
+                            3, 4 -> 4
+                            else -> 8
+                        },
                         webglVendor = webglVendor.trim().ifBlank { "Google Inc." },
                         webglRenderer = webglRenderer.trim().ifBlank { "ANGLE Generic" },
                         defaultTimezone = timezone,

@@ -31,6 +31,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -178,12 +179,28 @@ fun BrowserTabSwitcherSheet(
                                 }
                             }
                             Text(
-                                text = tab.displayHost,
+                                text = if (tab.isLoading && !isActive) {
+                                    "Loading ${tab.progress}% · ${tab.displayHost}"
+                                } else {
+                                    tab.displayHost
+                                },
                                 style = MonoBodyStyle,
                                 color = if (isActive) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (tab.isLoading) {
+                                Spacer(Modifier.height(4.dp))
+                                LinearProgressIndicator(
+                                    progress = { (tab.progress / 100f).coerceIn(0.08f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                    color = if (isActive) accentColor else ElectricMint,
+                                    trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                )
+                            }
                         }
 
                         IconButton(
