@@ -342,7 +342,7 @@ class GithubUpdateManager {
 
     companion object {
         // Set your GitHub repository slug here (owner/repo)
-        const val DEFAULT_GITHUB_REPO = "rakibtech/XR-Browser"
+        const val DEFAULT_GITHUB_REPO = "rakibtech29/xr_browser"
 
         private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
