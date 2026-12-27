@@ -10,12 +10,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.view.ViewGroup
+import android.net.http.SslError
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -95,6 +99,8 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.rakibtech.xrbrowser.data.model.AppSettings
 import com.rakibtech.xrbrowser.data.model.BrowserProfile
+import com.rakibtech.xrbrowser.data.model.ConnectionLogStore
+import com.rakibtech.xrbrowser.data.model.LogCategory
 import com.rakibtech.xrbrowser.data.model.ProfileWithProxy
 import com.rakibtech.xrbrowser.data.model.ProxyConfig
 import com.rakibtech.xrbrowser.data.model.VeilUrls
@@ -167,7 +173,11 @@ fun BrowserScreen(
     var showInspectorSheet by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
     var noticeBanner by remember { mutableStateOf<String?>(null) }
-    var sessionReady by remember(profile.id, proxy?.id) { mutableStateOf(false) }
+    var lastBridgeError by remember(profile.id, proxy?.id, proxy?.type) { mutableStateOf<String?>(null) }
+    var lastFrameFailed by remember(profile.id) { mutableStateOf(false) }
+    var proxySessionToken by remember(profile.id) { mutableStateOf<Long?>(null) }
+    var sessionReady by remember(profile.id, proxy?.id, proxy?.type) { mutableStateOf(false) }
+    val consoleLogThrottle = remember(profile.id) { mutableMapOf<String, Long>() }
     val shouldBlockPopups = settings.blockPopups
 
     val injectionScript = remember(
@@ -363,6 +373,7 @@ fun BrowserScreen(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    lastFrameFailed = false
                     val displayUrl = if (url == "https://veil.local/lab" || url == null) VeilUrls.LAB_URL else url
                     updateTab(tabId) {
                         it.copy(
@@ -379,6 +390,12 @@ fun BrowserScreen(
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    if (!lastFrameFailed && url != null && url.startsWith("http")) {
+                        lastBridgeError = null
+                        if (noticeBanner?.startsWith("Proxy ") == true || noticeBanner?.startsWith("Load error:") == true) {
+                            noticeBanner = null
+                        }
+                    }
                     val pageTitle = view?.title?.takeIf { it.isNotBlank() && it != "about:blank" }
                     updateTab(tabId) {
                         it.copy(
@@ -405,16 +422,86 @@ fun BrowserScreen(
                     error: WebResourceError?,
                 ) {
                     super.onReceivedError(view, request, error)
+                    val reqUrl = request?.url?.toString().orEmpty()
+                    val reqHost = request?.url?.host
+                    val desc = error?.description?.toString().orEmpty()
+                    val detail = lastBridgeError?.takeIf { it.isNotBlank() } ?: desc
                     if (request?.isForMainFrame == true) {
-                        val desc = error?.description?.toString().orEmpty()
+                        lastFrameFailed = true
+                        ConnectionLogStore.error(
+                            category = LogCategory.BROWSER,
+                            title = "Main-frame error: ${reqHost ?: reqUrl.take(48)}",
+                            detail = detail,
+                            targetHost = reqHost,
+                            profileName = profile.name,
+                        )
                         val hint = if (proxy != null) {
-                            "Proxy (${proxy.type.label} ${proxy.host}:${proxy.port}): $desc"
+                            "Proxy (${proxy.type.label} ${proxy.host}:${proxy.port}): $detail"
                         } else {
                             "Load error: $desc"
                         }
                         noticeBanner = hint
                         updateTab(tabId) { it.copy(isLoading = false) }
+                    } else if (desc.contains("PROXY", ignoreCase = true) || desc.contains("TUNNEL", ignoreCase = true)) {
+                        ConnectionLogStore.warn(
+                            category = LogCategory.PROXY,
+                            title = "Subresource proxy error: ${reqHost ?: "unknown"}",
+                            detail = desc,
+                            targetHost = reqHost,
+                            profileName = profile.name,
+                        )
                     }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?,
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    val code = errorResponse?.statusCode ?: return
+                    val reqHost = request?.url?.host
+                    val reqUrl = request?.url?.toString().orEmpty()
+                    val isMainFrame = request?.isForMainFrame == true
+                    if (code >= 400 && (isMainFrame || code == 407 || code == 403 || code == 429 || code >= 500)) {
+                        val scopeLabel = if (isMainFrame) "main frame" else "resource"
+                        val detail = "${errorResponse.reasonPhrase.orEmpty()} ($scopeLabel)".trim()
+                        if (code >= 500 || code == 407) {
+                            ConnectionLogStore.error(
+                                category = LogCategory.HTTP,
+                                title = "HTTP $code: ${reqHost ?: reqUrl.take(48)}",
+                                detail = detail,
+                                targetHost = reqHost,
+                                statusCode = code,
+                                profileName = profile.name,
+                            )
+                        } else {
+                            ConnectionLogStore.warn(
+                                category = LogCategory.HTTP,
+                                title = "HTTP $code: ${reqHost ?: reqUrl.take(48)}",
+                                detail = detail,
+                                targetHost = reqHost,
+                                statusCode = code,
+                                profileName = profile.name,
+                            )
+                        }
+                    }
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?,
+                ) {
+                    val urlHost = runCatching { Uri.parse(error?.url.orEmpty()).host }.getOrNull()
+                    ConnectionLogStore.error(
+                        category = LogCategory.BROWSER,
+                        title = "SSL error: ${urlHost ?: error?.url.orEmpty()}",
+                        detail = "Primary error code ${error?.primaryError} — blocked for safety",
+                        targetHost = urlHost,
+                        profileName = profile.name,
+                    )
+                    handler?.cancel()
                 }
 
                 override fun onReceivedHttpAuthRequest(
@@ -423,6 +510,14 @@ fun BrowserScreen(
                     host: String?,
                     realm: String?,
                 ) {
+                    ConnectionLogStore.warn(
+                        category = LogCategory.PROXY,
+                        title = "HTTP Auth challenge: ${host ?: "unknown"}",
+                        detail = "Realm: ${realm.orEmpty().ifBlank { "default" }}",
+                        targetHost = host,
+                        statusCode = 407,
+                        profileName = profile.name,
+                    )
                     if (proxy != null && proxy.hasAuth && host?.contains(proxy.host, ignoreCase = true) == true) {
                         handler?.proceed(proxy.username, proxy.password)
                     } else {
@@ -434,6 +529,16 @@ fun BrowserScreen(
                     view: WebView?,
                     detail: RenderProcessGoneDetail?,
                 ): Boolean {
+                    ConnectionLogStore.error(
+                        category = LogCategory.BROWSER,
+                        title = "WebView renderer crashed",
+                        detail = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail != null) {
+                            "didCrash=${detail.didCrash()}"
+                        } else {
+                            "Renderer process terminated"
+                        },
+                        profileName = profile.name,
+                    )
                     webViews.remove(tabId)
                     updateTab(tabId) { it.copy(isLoading = false, rendererCrashed = true) }
                     runCatching {
@@ -445,6 +550,46 @@ fun BrowserScreen(
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    val msg = consoleMessage?.message().orEmpty()
+                    val now = System.currentTimeMillis()
+                    if (msg.contains("[XR-LEAK-WEBRTC]")) {
+                        val last = consoleLogThrottle["leak_webrtc"] ?: 0L
+                        if (now - last > 5_000L) {
+                            consoleLogThrottle["leak_webrtc"] = now
+                            ConnectionLogStore.leak(
+                                category = LogCategory.WEBRTC,
+                                title = "WebRTC IP leak risk detected",
+                                detail = msg.substringAfter("] ").ifBlank { msg },
+                                profileName = profile.name,
+                            )
+                        }
+                    } else if (msg.contains("[XR-WEBRTC-BLOCKED]")) {
+                        val last = consoleLogThrottle["block_webrtc"] ?: 0L
+                        if (now - last > 8_000L) {
+                            consoleLogThrottle["block_webrtc"] = now
+                            ConnectionLogStore.ok(
+                                category = LogCategory.WEBRTC,
+                                title = "WebRTC blocked by shield",
+                                detail = msg.substringAfter("] ").ifBlank { msg },
+                                profileName = profile.name,
+                            )
+                        }
+                    } else if (msg.contains("[XR-WEBRTC-RELAY]")) {
+                        val last = consoleLogThrottle["relay_webrtc"] ?: 0L
+                        if (now - last > 8_000L) {
+                            consoleLogThrottle["relay_webrtc"] = now
+                            ConnectionLogStore.info(
+                                category = LogCategory.WEBRTC,
+                                title = "WebRTC relay mode enforced",
+                                detail = "iceTransportPolicy='relay' active",
+                                profileName = profile.name,
+                            )
+                        }
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     updateTab(tabId) {
                         it.copy(progress = newProgress, isLoading = newProgress in 1..99)
@@ -541,9 +686,19 @@ fun BrowserScreen(
             CookieIsolationManager.clearLiveSession(webViews[activeTabId], clearCache = true)
         }
         CookieIsolationManager.restoreProfileCookies(repository, profile.id)
-        WebViewProxyManager.applyProxy(
+        lastBridgeError = null
+        val token = WebViewProxyManager.applyProxy(
             proxy = proxy,
             executor = mainExecutor,
+            profileName = profile.name,
+            onBridgeError = { errMsg ->
+                mainExecutor.execute {
+                    lastBridgeError = errMsg
+                    if (proxy != null) {
+                        noticeBanner = "Proxy (${proxy.type.label} ${proxy.host}:${proxy.port}): $errMsg"
+                    }
+                }
+            },
         ) { result ->
             if (proxy != null && !result.applied) {
                 noticeBanner = result.message
@@ -552,6 +707,7 @@ fun BrowserScreen(
             }
             sessionReady = true
         }
+        proxySessionToken = token
     }
 
     DisposableEffect(profile.id) {
@@ -562,7 +718,7 @@ fun BrowserScreen(
                     CookieIsolationManager.snapshotUrlCookies(repository, profile.id, activeUrl)
                 }
             }
-            WebViewProxyManager.clearProxy(mainExecutor)
+            WebViewProxyManager.clearProxy(mainExecutor, expectedToken = proxySessionToken)
             val viewsToDestroy = webViews.values.toList()
             webViews.clear()
             // Defer destruction to next main-loop tick so AndroidView finishes detaching first
@@ -691,12 +847,32 @@ fun BrowserScreen(
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    text = msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 4.dp),
+                    )
+                    IconButton(
+                        onClick = { noticeBanner = null },
+                        modifier = Modifier.testTag("dismiss_notice_banner_btn"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss notice",
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
         }
 

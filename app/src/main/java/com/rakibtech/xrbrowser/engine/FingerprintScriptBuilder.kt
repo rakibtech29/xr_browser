@@ -28,9 +28,10 @@ object FingerprintScriptBuilder {
             WebRtcMode.DISABLED -> """
                 try {
                     const blockRtc = function() {
+                        console.info('[XR-WEBRTC-BLOCKED] Blocked RTCPeerConnection attempt');
                         throw new Error('WebRTC disabled by XR Browser privacy shield');
                     };
-                    Object.defineProperty(window, 'RTCPeerConnection', { get: () => undefined, configurable: true });
+                    Object.defineProperty(window, 'RTCPeerConnection', { get: () => { console.info('[XR-WEBRTC-BLOCKED] RTCPeerConnection hidden'); return undefined; }, configurable: true });
                     Object.defineProperty(window, 'webkitRTCPeerConnection', { get: () => undefined, configurable: true });
                     Object.defineProperty(window, 'mozRTCPeerConnection', { get: () => undefined, configurable: true });
                     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
@@ -44,6 +45,7 @@ object FingerprintScriptBuilder {
                     const OrigPC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
                     if (OrigPC) {
                         const PatchedPC = function(config, constraints) {
+                            console.info('[XR-WEBRTC-RELAY] Enforced iceTransportPolicy=relay');
                             const safeConfig = Object.assign({}, config || {}, { iceTransportPolicy: 'relay' });
                             return new OrigPC(safeConfig, constraints);
                         };
@@ -54,7 +56,20 @@ object FingerprintScriptBuilder {
                 } catch(e) {}
             """.trimIndent()
 
-            WebRtcMode.STANDARD -> ""
+            WebRtcMode.STANDARD -> """
+                try {
+                    const OrigPC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+                    if (OrigPC) {
+                        const WrappedPC = function(config, constraints) {
+                            console.warn('[XR-LEAK-WEBRTC] Page opened RTCPeerConnection in Standard mode — real IP may leak');
+                            return new OrigPC(config, constraints);
+                        };
+                        WrappedPC.prototype = OrigPC.prototype;
+                        window.RTCPeerConnection = WrappedPC;
+                        if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = WrappedPC;
+                    }
+                } catch(e) {}
+            """.trimIndent()
         }
 
         val canvasNoiseBlock = if (profile.canvasNoiseEnabled) {

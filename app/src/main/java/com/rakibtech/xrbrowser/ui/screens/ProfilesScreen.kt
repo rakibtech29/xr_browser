@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
@@ -105,6 +106,7 @@ fun ProfilesScreen(
     onClearSession: (Long) -> Unit,
     onDeleteProfile: (BrowserProfile) -> Unit,
     onQuickRandomProfile: () -> Unit,
+    onOpenSidebar: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -148,6 +150,7 @@ fun ProfilesScreen(
         ) {
             item {
                 DashboardHeaderRow(
+                    onOpenSidebar = onOpenSidebar,
                     onQuickRandom = onQuickRandomProfile,
                 )
             }
@@ -301,6 +304,7 @@ fun ProfilesScreen(
 
 @Composable
 private fun DashboardHeaderRow(
+    onOpenSidebar: () -> Unit,
     onQuickRandom: () -> Unit,
 ) {
     Row(
@@ -310,27 +314,43 @@ private fun DashboardHeaderRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            IconButton(
+                onClick = onOpenSidebar,
+                modifier = Modifier.testTag("open_sidebar_btn"),
+            ) {
                 Icon(
-                    imageVector = Icons.Rounded.Shield,
-                    contentDescription = "XR Browser",
-                    tint = ElectricMint,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "XR Browser",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
+                    imageVector = Icons.Rounded.Menu,
+                    contentDescription = "Open menu",
                 )
             }
-            Text(
-                text = "Isolated anti-detect browser workspace",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = "XR Browser",
+                        tint = ElectricMint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "XR Browser",
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "Isolated anti-detect browser workspace",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
+        Spacer(Modifier.width(8.dp))
 
         Surface(
             onClick = onQuickRandom,

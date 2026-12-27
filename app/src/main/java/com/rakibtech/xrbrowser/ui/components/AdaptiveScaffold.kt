@@ -16,11 +16,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -67,6 +71,13 @@ enum class VeilTopTab(
         unselectedIcon = Icons.Outlined.Language,
         testTag = "nav_proxies",
     ),
+    LOGS(
+        route = "logs",
+        label = "Logs",
+        selectedIcon = Icons.Rounded.Terminal,
+        unselectedIcon = Icons.Outlined.Terminal,
+        testTag = "nav_logs",
+    ),
     VAULT(
         route = "vault",
         label = "Vault",
@@ -81,6 +92,7 @@ fun VeilAdaptiveShell(
     currentRoute: String?,
     onSelectTab: (VeilTopTab) -> Unit,
     snackbarHostState: SnackbarHostState,
+    logsAlertCount: Int = 0,
     floatingActionButton: @Composable () -> Unit = {},
     content: @Composable (PaddingValues) -> Unit,
 ) {
@@ -110,10 +122,10 @@ fun VeilAdaptiveShell(
                                 selected = selected,
                                 onClick = { onSelectTab(tab) },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label,
-                                        modifier = Modifier.size(22.dp),
+                                    TabIconWithBadge(
+                                        tab = tab,
+                                        selected = selected,
+                                        badgeCount = if (tab == VeilTopTab.LOGS) logsAlertCount else 0,
                                     )
                                 },
                                 label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
@@ -151,10 +163,10 @@ fun VeilAdaptiveShell(
                                 selected = selected,
                                 onClick = { onSelectTab(tab) },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label,
-                                        modifier = Modifier.size(22.dp),
+                                    TabIconWithBadge(
+                                        tab = tab,
+                                        selected = selected,
+                                        badgeCount = if (tab == VeilTopTab.LOGS) logsAlertCount else 0,
                                     )
                                 },
                                 label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
@@ -174,5 +186,36 @@ fun VeilAdaptiveShell(
                 content(innerPadding)
             }
         }
+    }
+}
+
+@Composable
+private fun TabIconWithBadge(
+    tab: VeilTopTab,
+    selected: Boolean,
+    badgeCount: Int,
+) {
+    val icon = @Composable {
+        Icon(
+            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+            contentDescription = tab.label,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+    if (badgeCount > 0) {
+        BadgedBox(
+            badge = {
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ) {
+                    Text(if (badgeCount > 99) "99+" else badgeCount.toString())
+                }
+            },
+        ) {
+            icon()
+        }
+    } else {
+        icon()
     }
 }

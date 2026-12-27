@@ -4,14 +4,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -21,20 +27,31 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.rakibtech.xrbrowser.data.model.ConnectionLogStore
+import com.rakibtech.xrbrowser.data.model.LogLevel
+import com.rakibtech.xrbrowser.data.network.DownloadState
+import com.rakibtech.xrbrowser.data.network.GithubUpdateManager
+import com.rakibtech.xrbrowser.ui.components.AboutAppDialog
+import com.rakibtech.xrbrowser.ui.components.AppSidebarDrawerContent
+import com.rakibtech.xrbrowser.ui.components.DownloadProgressDialog
+import com.rakibtech.xrbrowser.ui.components.UpdateCheckDialog
 import com.rakibtech.xrbrowser.ui.components.VeilAdaptiveShell
 import com.rakibtech.xrbrowser.ui.components.VeilTopTab
 import com.rakibtech.xrbrowser.ui.screens.BrowserScreen
 import com.rakibtech.xrbrowser.ui.screens.FingerprintsScreen
+import com.rakibtech.xrbrowser.ui.screens.LogsScreen
 import com.rakibtech.xrbrowser.ui.screens.ProfileEditorScreen
 import com.rakibtech.xrbrowser.ui.screens.ProfilesScreen
 import com.rakibtech.xrbrowser.ui.screens.ProxiesScreen
 import com.rakibtech.xrbrowser.ui.screens.VaultSettingsScreen
 import com.rakibtech.xrbrowser.ui.viewmodel.VeilViewModel
+import kotlinx.coroutines.launch
 
 object VeilRoutes {
     const val PROFILES = "profiles"
     const val FINGERPRINTS = "fingerprints"
     const val PROXIES = "proxies"
+    const val LOGS = "logs"
     const val VAULT = "vault"
     const val EDITOR = "editor/{profileId}"
     const val BROWSER = "browser/{profileId}"
@@ -47,9 +64,29 @@ object VeilRoutes {
 fun VeilAppRoot(viewModel: VeilViewModel) {
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+    val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
+    val logEntries by ConnectionLogStore.entries.collectAsStateWithLifecycle()
+    val logsAlertCount = remember(logEntries) {
+        logEntries.count { it.level == LogLevel.ERROR || it.level == LogLevel.LEAK }
+    }
+    val openSidebar: () -> Unit = { scope.launch { drawerState.open() } }
+    val navigateTopTab: (String) -> Unit = { route ->
+        if (currentRoute != route) {
+            navController.navigate(route) {
+                popUpTo(VeilRoutes.PROFILES) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.toastMessage.collect { msg ->
@@ -61,6 +98,7 @@ fun VeilAppRoot(viewModel: VeilViewModel) {
         VeilRoutes.PROFILES,
         VeilRoutes.FINGERPRINTS,
         VeilRoutes.PROXIES,
+        VeilRoutes.LOGS,
         VeilRoutes.VAULT,
     )
 
@@ -81,6 +119,7 @@ fun VeilAppRoot(viewModel: VeilViewModel) {
                     onClearSession = { viewModel.clearProfileSession(it) },
                     onDeleteProfile = { viewModel.deleteProfile(it) },
                     onQuickRandomProfile = { viewModel.createQuickRandomProfile() },
+                    onOpenSidebar = openSidebar,
                 )
             }
 
@@ -95,6 +134,7 @@ fun VeilAppRoot(viewModel: VeilViewModel) {
                     onImportJsonFingerprints = { viewModel.importCustomFingerprints(it) },
                     onDeleteCustomFingerprint = { id, name -> viewModel.deleteCustomFingerprint(id, name) },
                     onNotify = { viewModel.notifyMessage(it) },
+                    onOpenSidebar = openSidebar,
                 )
             }
 
@@ -106,6 +146,14 @@ fun VeilAppRoot(viewModel: VeilViewModel) {
                     onDeleteProxy = { viewModel.deleteProxy(it) },
                     onTestProxy = { viewModel.testProxy(it) },
                     onTestAll = { viewModel.testAllProxies() },
+                    onOpenSidebar = openSidebar,
+                )
+            }
+
+            composable(VeilRoutes.LOGS) {
+                LogsScreen(
+                    onNotify = { viewModel.notifyMessage(it) },
+                    onOpenSidebar = openSidebar,
                 )
             }
 
@@ -120,6 +168,7 @@ fun VeilAppRoot(viewModel: VeilViewModel) {
                     onSetClearCacheOnSwitch = { viewModel.setClearCacheOnSwitch(it) },
                     onSetBlockPopups = { viewModel.setBlockPopups(it) },
                     onClearAllData = { viewModel.clearAllBrowserData() },
+                    onOpenSidebar = openSidebar,
                 )
             }
 
@@ -176,36 +225,94 @@ fun VeilAppRoot(viewModel: VeilViewModel) {
     }
 
     if (isTopLevel) {
-        VeilAdaptiveShell(
-            currentRoute = currentRoute,
-            onSelectTab = { tab: VeilTopTab ->
-                if (currentRoute != tab.route) {
-                    navController.navigate(tab.route) {
-                        popUpTo(VeilRoutes.PROFILES) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
-                }
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            drawerContent = {
+                AppSidebarDrawerContent(
+                    currentRoute = currentRoute,
+                    profileCount = uiState.profiles.size,
+                    proxyCount = uiState.proxies.size,
+                    onlineProxyCount = uiState.onlineProxyCount,
+                    logsAlertCount = logsAlertCount,
+                    githubRepo = GithubUpdateManager.DEFAULT_GITHUB_REPO,
+                    updateState = updateCheckState,
+                    onNavigateProfiles = {
+                        scope.launch { drawerState.close() }
+                        navigateTopTab(VeilRoutes.PROFILES)
+                    },
+                    onNavigateLogs = {
+                        scope.launch { drawerState.close() }
+                        navigateTopTab(VeilRoutes.LOGS)
+                    },
+                    onOpenCheckUpdate = {
+                        scope.launch { drawerState.close() }
+                        showUpdateDialog = true
+                        viewModel.checkForUpdate()
+                    },
+                    onOpenAbout = {
+                        scope.launch { drawerState.close() }
+                        showAboutDialog = true
+                    },
+                )
             },
-            snackbarHostState = snackbarHostState,
-            floatingActionButton = {
-                if (currentRoute == VeilRoutes.PROFILES) {
-                    FloatingActionButton(
-                        onClick = { navController.navigate(VeilRoutes.editor(0L)) },
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.testTag("fab_new_profile"),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "Create profile")
+        ) {
+            VeilAdaptiveShell(
+                currentRoute = currentRoute,
+                onSelectTab = { tab: VeilTopTab -> navigateTopTab(tab.route) },
+                snackbarHostState = snackbarHostState,
+                logsAlertCount = logsAlertCount,
+                floatingActionButton = {
+                    if (currentRoute == VeilRoutes.PROFILES) {
+                        FloatingActionButton(
+                            onClick = { navController.navigate(VeilRoutes.editor(0L)) },
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.testTag("fab_new_profile"),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Create profile")
+                        }
                     }
+                },
+            ) { innerPadding ->
+                Box(modifier = Modifier.padding(innerPadding)) {
+                    mainContent()
                 }
-            },
-        ) { innerPadding ->
-            Box(modifier = Modifier.padding(innerPadding)) {
-                mainContent()
             }
         }
     } else {
         mainContent()
+    }
+
+    if (showAboutDialog) {
+        AboutAppDialog(
+            githubRepo = GithubUpdateManager.DEFAULT_GITHUB_REPO,
+            onCheckUpdate = {
+                showUpdateDialog = true
+                viewModel.checkForUpdate()
+            },
+            onDismiss = { showAboutDialog = false },
+        )
+    }
+
+    if (showUpdateDialog) {
+        UpdateCheckDialog(
+            githubRepo = GithubUpdateManager.DEFAULT_GITHUB_REPO,
+            state = updateCheckState,
+            onRecheck = { viewModel.checkForUpdate() },
+            onStartDownload = { release ->
+                showUpdateDialog = false
+                viewModel.startUpdateDownload(release)
+            },
+            onDismiss = { showUpdateDialog = false },
+        )
+    }
+
+    if (downloadState != DownloadState.Idle) {
+        DownloadProgressDialog(
+            state = downloadState,
+            onCancel = { viewModel.cancelUpdateDownload() },
+            onInstall = { completed -> viewModel.installDownloadedUpdate(completed) },
+            onDismiss = { viewModel.dismissDownloadWindow() },
+        )
     }
 }

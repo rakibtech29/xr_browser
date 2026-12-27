@@ -25,6 +25,7 @@ class SettingsDataStore(private val context: Context) {
         val DEFAULT_AUDIO_NOISE = booleanPreferencesKey("default_audio_noise")
         val CLEAR_CACHE_ON_SWITCH = booleanPreferencesKey("clear_cache_on_switch")
         val BLOCK_POPUPS = booleanPreferencesKey("block_popups")
+        val GITHUB_REPO = stringPreferencesKey("github_repo")
     }
 
     val settingsFlow: Flow<AppSettings> = context.veilDataStore.data.map { prefs ->
@@ -40,6 +41,7 @@ class SettingsDataStore(private val context: Context) {
             defaultAudioNoise = prefs[Keys.DEFAULT_AUDIO_NOISE] ?: true,
             clearCacheOnProfileSwitch = prefs[Keys.CLEAR_CACHE_ON_SWITCH] ?: true,
             blockPopups = prefs[Keys.BLOCK_POPUPS] ?: true,
+            githubRepo = prefs[Keys.GITHUB_REPO].orEmpty(),
         )
     }
 
@@ -69,5 +71,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setBlockPopups(enabled: Boolean) {
         context.veilDataStore.edit { it[Keys.BLOCK_POPUPS] = enabled }
+    }
+
+    suspend fun setGithubRepo(repoSlug: String) {
+        context.veilDataStore.edit { it[Keys.GITHUB_REPO] = repoSlug.trim() }
     }
 }

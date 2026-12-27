@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Speed
@@ -98,6 +99,7 @@ fun ProxiesScreen(
     onDeleteProxy: (ProxyConfig) -> Unit,
     onTestProxy: (ProxyConfig) -> Unit,
     onTestAll: () -> Unit,
+    onOpenSidebar: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var activeFilter by remember { mutableStateOf(ProxyFilter.ALL) }
@@ -140,27 +142,40 @@ fun ProxiesScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Language,
-                                contentDescription = null,
-                                tint = ElectricMint,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        IconButton(
+                            onClick = onOpenSidebar,
+                            modifier = Modifier.testTag("open_sidebar_btn_proxies"),
+                        ) {
+                            Icon(Icons.Rounded.Menu, contentDescription = "Open menu")
+                        }
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Language,
+                                    contentDescription = null,
+                                    tint = ElectricMint,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Proxy Vault",
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Text(
-                                text = "Proxy Vault",
-                                style = MaterialTheme.typography.headlineLarge,
-                                color = MaterialTheme.colorScheme.onBackground,
+                                text = "Assign HTTP, HTTPS, or SOCKS5 endpoints per profile",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(
-                            text = "Assign HTTP, HTTPS, or SOCKS5 endpoints per profile",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
+                    Spacer(Modifier.width(8.dp))
 
                     OutlinedButton(
                         onClick = { showImportSheet = true },
@@ -231,6 +246,14 @@ fun ProxiesScreen(
                         proxy = proxy,
                         assignedCount = uiState.profileCountByProxyId[proxy.id] ?: 0,
                         onTest = { onTestProxy(proxy) },
+                        onSwitchToHttp = {
+                            onSaveProxy(
+                                proxy.copy(
+                                    type = ProxyType.HTTP,
+                                    lastError = null,
+                                ),
+                            )
+                        },
                         onEdit = {
                             editingProxy = proxy
                             showAddSheet = true
@@ -352,6 +375,7 @@ private fun ProxyCard(
     proxy: ProxyConfig,
     assignedCount: Int,
     onTest: () -> Unit,
+    onSwitchToHttp: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -456,20 +480,33 @@ private fun ProxyCard(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onTest,
-                    enabled = proxy.lastStatus != ProxyStatus.CHECKING,
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("test_proxy_${proxy.id}"),
-                ) {
-                    if (proxy.lastStatus == ProxyStatus.CHECKING) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Rounded.Speed, null, Modifier.size(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (proxy.type == ProxyType.HTTPS && proxy.lastError?.contains("switch type to HTTP", ignoreCase = true) == true) {
+                        OutlinedButton(
+                            onClick = onSwitchToHttp,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("switch_proxy_http_${proxy.id}"),
+                        ) {
+                            Text("Use HTTP")
+                        }
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Ping Test")
+
+                    OutlinedButton(
+                        onClick = onTest,
+                        enabled = proxy.lastStatus != ProxyStatus.CHECKING,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("test_proxy_${proxy.id}"),
+                    ) {
+                        if (proxy.lastStatus == ProxyStatus.CHECKING) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.Speed, null, Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text("Ping Test")
+                    }
                 }
             }
         }
@@ -570,6 +607,11 @@ private fun ProxyEditorSheet(
                 )
             }
         }
+        Text(
+            text = proxyTypeHint(type),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
         OutlinedTextField(
             value = label,
@@ -698,6 +740,11 @@ private fun ProxyBulkImportSheet(
                 )
             }
         }
+        Text(
+            text = proxyTypeHint(defaultType),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
         OutlinedTextField(
             value = rawText,
@@ -728,4 +775,10 @@ private fun ProxyBulkImportSheet(
             Text("Parse & Import Proxies")
         }
     }
+}
+
+private fun proxyTypeHint(type: ProxyType): String = when (type) {
+    ProxyType.HTTP -> "Standard proxy for both HTTP & HTTPS sites (uses CONNECT tunnel)."
+    ProxyType.HTTPS -> "Only use when the proxy server itself requires TLS on its port."
+    ProxyType.SOCKS5 -> "SOCKS5 tunnel with remote DNS resolution and optional auth."
 }

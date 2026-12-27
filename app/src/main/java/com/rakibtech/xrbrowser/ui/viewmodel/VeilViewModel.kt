@@ -17,9 +17,15 @@ import com.rakibtech.xrbrowser.data.model.ProxyParser
 import com.rakibtech.xrbrowser.data.model.ProxyStatus
 import com.rakibtech.xrbrowser.data.model.ProxyType
 import com.rakibtech.xrbrowser.data.model.WebRtcMode
+import com.rakibtech.xrbrowser.data.network.DownloadState
+import com.rakibtech.xrbrowser.data.network.GithubReleaseInfo
+import com.rakibtech.xrbrowser.data.network.GithubUpdateManager
+import com.rakibtech.xrbrowser.data.network.InstallLaunchResult
 import com.rakibtech.xrbrowser.data.network.ProxyTester
+import com.rakibtech.xrbrowser.data.network.UpdateCheckState
 import com.rakibtech.xrbrowser.data.repository.VeilRepository
 import com.rakibtech.xrbrowser.engine.CookieIsolationManager
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +65,14 @@ class VeilViewModel(application: Application) : AndroidViewModel(application) {
     private val _isTestingAll = MutableStateFlow(false)
     private val _toastMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastMessage: SharedFlow<String> = _toastMessage.asSharedFlow()
+
+    private val updateManager = GithubUpdateManager()
+    private val _updateCheckState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateCheckState: StateFlow<UpdateCheckState> = _updateCheckState.asStateFlow()
+
+    private val _downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
+    val downloadState: StateFlow<DownloadState> = _downloadState.asStateFlow()
+    private var downloadJob: Job? = null
 
     // Pending preset when user taps "Use Fingerprint" from the Fingerprints tab
     private val _pendingFingerprintPreset = MutableStateFlow<DeviceFingerprint?>(null)
@@ -265,6 +279,58 @@ class VeilViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setBlockPopups(enabled: Boolean) {
         viewModelScope.launch { repository.setBlockPopups(enabled) }
+    }
+
+    fun checkForUpdate() {
+        _updateCheckState.value = UpdateCheckState.Checking
+        viewModelScope.launch {
+            _updateCheckState.value = updateManager.checkLatestRelease(GithubUpdateManager.DEFAULT_GITHUB_REPO)
+        }
+    }
+
+    fun startUpdateDownload(release: GithubReleaseInfo) {
+        if (downloadJob?.isActive == true) return
+        downloadJob = viewModelScope.launch {
+            _downloadState.value = DownloadState.Downloading(
+                fileName = release.apkName ?: "xr-browser-${release.version}.apk",
+                version = release.version,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes,
+                speedBytesPerSec = 0.0,
+                etaSeconds = null,
+            )
+            val finalState = updateManager.downloadApk(getApplication(), release) { progress ->
+                _downloadState.value = progress
+            }
+            _downloadState.value = finalState
+            if (finalState is DownloadState.Completed) {
+                emitToast("Update v${finalState.version} downloaded")
+            } else if (finalState is DownloadState.Error) {
+                emitToast(finalState.message)
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateManager.cancelDownload()
+        downloadJob?.cancel()
+        downloadJob = null
+        _downloadState.value = DownloadState.Cancelled
+    }
+
+    fun dismissDownloadWindow() {
+        if (downloadJob?.isActive != true) {
+            _downloadState.value = DownloadState.Idle
+        }
+    }
+
+    fun installDownloadedUpdate(state: DownloadState.Completed) {
+        when (val result = updateManager.installApk(getApplication(), state.file)) {
+            InstallLaunchResult.Launched -> emitToast("Opening Android installer...")
+            InstallLaunchResult.PermissionRequired ->
+                emitToast("Allow 'Install unknown apps' for XR Browser, then tap Install again")
+            is InstallLaunchResult.Failed -> emitToast(result.message)
+        }
     }
 
     fun saveCustomFingerprint(entity: CustomFingerprintEntity) {

@@ -14,4 +14,5 @@ data class AppSettings(
     val defaultAudioNoise: Boolean = true,
     val clearCacheOnProfileSwitch: Boolean = true,
     val blockPopups: Boolean = true,
+    val githubRepo: String = "",
 )

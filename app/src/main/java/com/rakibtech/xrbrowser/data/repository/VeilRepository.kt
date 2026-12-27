@@ -158,4 +158,5 @@ class VeilRepository(
     suspend fun setDefaultAudioNoise(enabled: Boolean) = settingsDataStore.setDefaultAudioNoise(enabled)
     suspend fun setClearCacheOnSwitch(enabled: Boolean) = settingsDataStore.setClearCacheOnSwitch(enabled)
     suspend fun setBlockPopups(enabled: Boolean) = settingsDataStore.setBlockPopups(enabled)
+    suspend fun setGithubRepo(repoSlug: String) = settingsDataStore.setGithubRepo(repoSlug)
 }

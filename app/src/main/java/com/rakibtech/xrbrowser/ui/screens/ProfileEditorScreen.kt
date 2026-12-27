@@ -732,6 +732,15 @@ private fun QuickProxyFormSheet(onSave: (ProxyConfig) -> Unit) {
                 )
             }
         }
+        Text(
+            text = when (type) {
+                ProxyType.HTTP -> "Standard proxy for both HTTP & HTTPS sites (CONNECT tunnel)."
+                ProxyType.HTTPS -> "Only if the proxy server itself uses TLS on its port."
+                ProxyType.SOCKS5 -> "SOCKS5 tunnel with remote DNS & optional auth."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(value = host, onValueChange = { host = it.trim(); error = null }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.weight(2f))
