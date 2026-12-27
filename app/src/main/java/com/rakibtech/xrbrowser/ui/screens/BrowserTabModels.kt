@@ -9,6 +9,9 @@ import java.net.URLEncoder
 import java.util.UUID
 
 const val MAX_BROWSER_TABS = 16
+const val MIN_ZOOM_PERCENT = 50
+const val MAX_ZOOM_PERCENT = 200
+const val ZOOM_STEP_PERCENT = 10
 
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
@@ -19,6 +22,7 @@ data class BrowserTab(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val desktopMode: Boolean = false,
+    val zoomPercent: Int = 100,
     val rendererCrashed: Boolean = false,
     val rendererRestartKey: Int = 0,
 ) {

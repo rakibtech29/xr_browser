@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.view.HapticFeedbackConstants
+import android.view.View
 import android.view.ViewGroup
 import android.net.http.SslError
 import android.webkit.ConsoleMessage
@@ -181,6 +182,8 @@ fun BrowserScreen(
     var addressText by remember(profile.id) { mutableStateOf(activeTab.url) }
     var showInspectorSheet by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
+    var showZoomBar by remember { mutableStateOf(false) }
+    var showScrollToTop by remember(activeTab.id) { mutableStateOf(false) }
     var activeContextMenuTarget by remember { mutableStateOf<WebContextMenuTarget?>(null) }
     var noticeBanner by remember { mutableStateOf<BrowserBanner?>(null) }
     var lastBridgeError by remember(profile.id, proxy?.id, proxy?.type) { mutableStateOf<String?>(null) }
@@ -190,6 +193,7 @@ fun BrowserScreen(
     val consoleLogThrottle = remember(profile.id) { mutableMapOf<String, Long>() }
     val stagingWebViews = remember(profile.id) { mutableListOf<WebView>() }
     val latestBlockPopups by rememberUpdatedState(settings.blockPopups)
+    val latestActiveTabId by rememberUpdatedState(activeTab.id)
 
     val injectionScript = remember(
         profile.id,
@@ -463,6 +467,50 @@ fun BrowserScreen(
         webViews[activeTab.id]?.let { wv -> loadTargetInWebView(wv, target) }
     }
 
+    fun adjustActiveZoom(delta: Int) {
+        val next = (activeTab.zoomPercent + delta).coerceIn(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT)
+        updateTab(activeTab.id) { it.copy(zoomPercent = next) }
+        webViews[activeTab.id]?.let { wv ->
+            runCatching {
+                wv.settings.textZoom = next
+            }
+        }
+    }
+
+    fun resetActiveZoom() {
+        updateTab(activeTab.id) { it.copy(zoomPercent = 100) }
+        webViews[activeTab.id]?.let { wv ->
+            runCatching {
+                wv.settings.textZoom = 100
+                var steps = 0
+                while (wv.zoomOut() && steps < 12) {
+                    steps++
+                }
+            }
+        }
+    }
+
+    fun scrollActivePageToTop() {
+        webViews[activeTab.id]?.let { wv ->
+            runCatching {
+                wv.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
+                wv.postDelayed({ wv.scrollTo(0, 0) }, 220L)
+            }
+        }
+    }
+
+    fun scrollActivePageToBottom() {
+        webViews[activeTab.id]?.let { wv ->
+            runCatching {
+                wv.evaluateJavascript(
+                    "window.scrollTo({top: Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0), behavior: 'smooth'});",
+                    null,
+                )
+                wv.postDelayed({ wv.pageDown(true) }, 220L)
+            }
+        }
+    }
+
     fun createStealthWebView(
         ctx: Context,
         tabId: String,
@@ -470,6 +518,7 @@ fun BrowserScreen(
         startTarget: String?,
     ): WebView {
         val hasDocumentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        val initialZoom = tabs.firstOrNull { it.id == tabId }?.zoomPercent ?: 100
         return WebView(ctx).apply {
             val webView = this
             layoutParams = ViewGroup.LayoutParams(
@@ -478,15 +527,32 @@ fun BrowserScreen(
             )
             isLongClickable = true
             isHapticFeedbackEnabled = true
+            isVerticalScrollBarEnabled = true
+            isHorizontalScrollBarEnabled = true
+            isScrollbarFadingEnabled = true
+            scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isNestedScrollingEnabled = true
+            setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                if (tabId == latestActiveTabId) {
+                    val shouldShow = scrollY > 280
+                    if (showScrollToTop != shouldShow) {
+                        showScrollToTop = shouldShow
+                    }
+                }
+            }
             webView.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 @Suppress("DEPRECATION")
                 databaseEnabled = true
-                useWideViewPort = desktopMode
-                loadWithOverviewMode = desktopMode
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
+                textZoom = initialZoom
                 userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(profile.userAgent)
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setSupportMultipleWindows(true)
@@ -659,6 +725,51 @@ fun BrowserScreen(
                         view?.evaluateJavascript(injectionScript, null)
                     }
                     if (url != null && url.startsWith("http") && url != "https://veil.local/lab") {
+                        val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+                        val isMetaSite = host.contains("facebook.com") ||
+                            host.contains("fb.com") ||
+                            host.contains("instagram.com") ||
+                            host.contains("messenger.com")
+                        val extraMetaCss = if (isMetaSite) {
+                            """
+                            html, body {
+                                overflow-y: auto !important;
+                                height: auto !important;
+                                min-height: 100% !important;
+                                -webkit-overflow-scrolling: touch !important;
+                            }
+                            [data-cookiebanner], [role="dialog"], [aria-modal="true"] {
+                                padding-bottom: 92px !important;
+                            }
+                            """
+                        } else {
+                            ""
+                        }
+                        val modalScrollFixJs = """
+                            (function() {
+                                if (document.getElementById('__xr_modal_scroll_fix')) return;
+                                var st = document.createElement('style');
+                                st.id = '__xr_modal_scroll_fix';
+                                st.textContent = `
+                                    [role="dialog"], [aria-modal="true"], [data-cookiebanner] {
+                                        max-height: 100vh !important;
+                                        max-height: 100dvh !important;
+                                        overflow-y: auto !important;
+                                        -webkit-overflow-scrolling: touch !important;
+                                        box-sizing: border-box !important;
+                                    }
+                                    [role="dialog"] > div, [aria-modal="true"] > div {
+                                        max-height: 100vh !important;
+                                        max-height: 100dvh !important;
+                                        overflow-y: auto !important;
+                                        -webkit-overflow-scrolling: touch !important;
+                                    }
+                                    $extraMetaCss
+                                `;
+                                (document.head || document.documentElement).appendChild(st);
+                            })();
+                        """.trimIndent()
+                        view?.evaluateJavascript(modalScrollFixJs, null)
                         scope.launch {
                             CookieIsolationManager.snapshotUrlCookies(repository, profile.id, url)
                         }
@@ -1051,6 +1162,7 @@ fun BrowserScreen(
         val currentWv = webViews[activeTab.id]
         when {
             activeContextMenuTarget != null -> activeContextMenuTarget = null
+            showZoomBar -> showZoomBar = false
             showTabSwitcher -> showTabSwitcher = false
             showInspectorSheet -> showInspectorSheet = false
             currentWv != null && currentWv.canGoBack() -> currentWv.goBack()
@@ -1300,8 +1412,9 @@ fun BrowserScreen(
                         },
                         update = { view ->
                             view.settings.userAgentString = FingerprintScriptBuilder.sanitizeUserAgent(profile.userAgent)
-                            view.settings.useWideViewPort = activeTab.desktopMode
-                            view.settings.loadWithOverviewMode = activeTab.desktopMode
+                            view.settings.useWideViewPort = true
+                            view.settings.loadWithOverviewMode = true
+                            view.settings.textZoom = activeTab.zoomPercent
                             view.settings.javaScriptCanOpenWindowsAutomatically = true
                         },
                         onRelease = { view ->
@@ -1324,6 +1437,22 @@ fun BrowserScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+
+            if (sessionReady && !activeTab.rendererCrashed) {
+                BrowserViewportControlsOverlay(
+                    zoomPercent = activeTab.zoomPercent,
+                    expanded = showZoomBar,
+                    showScrollToTop = showScrollToTop,
+                    accentColor = accent,
+                    onToggleExpanded = { showZoomBar = !showZoomBar },
+                    onZoomOut = { adjustActiveZoom(-ZOOM_STEP_PERCENT) },
+                    onZoomReset = { resetActiveZoom() },
+                    onZoomIn = { adjustActiveZoom(ZOOM_STEP_PERCENT) },
+                    onScrollTop = { scrollActivePageToTop() },
+                    onScrollBottom = { scrollActivePageToBottom() },
+                    modifier = Modifier.align(Alignment.BottomEnd),
+                )
             }
         }
 
@@ -1368,8 +1497,9 @@ fun BrowserScreen(
                         val nextDesktop = !activeTab.desktopMode
                         updateTab(activeTab.id) { it.copy(desktopMode = nextDesktop) }
                         webViews[activeTab.id]?.let { wv ->
-                            wv.settings.useWideViewPort = nextDesktop
-                            wv.settings.loadWithOverviewMode = nextDesktop
+                            wv.settings.useWideViewPort = true
+                            wv.settings.loadWithOverviewMode = true
+                            wv.settings.textZoom = activeTab.zoomPercent
                             wv.reload()
                         }
                     },
@@ -1450,6 +1580,18 @@ fun BrowserScreen(
             IdentityInspectorSheet(
                 profile = profile,
                 proxy = proxy,
+                zoomPercent = activeTab.zoomPercent,
+                onZoomOut = { adjustActiveZoom(-ZOOM_STEP_PERCENT) },
+                onZoomReset = { resetActiveZoom() },
+                onZoomIn = { adjustActiveZoom(ZOOM_STEP_PERCENT) },
+                onScrollTop = {
+                    showInspectorSheet = false
+                    scrollActivePageToTop()
+                },
+                onScrollBottom = {
+                    showInspectorSheet = false
+                    scrollActivePageToBottom()
+                },
                 onSelectBookmark = { url ->
                     showInspectorSheet = false
                     navigateActiveTab(url)
@@ -1521,6 +1663,12 @@ fun BrowserScreen(
 private fun IdentityInspectorSheet(
     profile: BrowserProfile,
     proxy: ProxyConfig?,
+    zoomPercent: Int,
+    onZoomOut: () -> Unit,
+    onZoomReset: () -> Unit,
+    onZoomIn: () -> Unit,
+    onScrollTop: () -> Unit,
+    onScrollBottom: () -> Unit,
     onSelectBookmark: (String) -> Unit,
     onOpenBookmarkInNewTab: (String) -> Unit,
     onRotateSeeds: () -> Unit,
@@ -1565,6 +1713,15 @@ private fun IdentityInspectorSheet(
                 Text("TZ/Locale: ${profile.timezone} • ${profile.language}", style = MonoBodyStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+
+        ViewportZoomScrollCard(
+            zoomPercent = zoomPercent,
+            onZoomOut = onZoomOut,
+            onZoomReset = onZoomReset,
+            onZoomIn = onZoomIn,
+            onScrollTop = onScrollTop,
+            onScrollBottom = onScrollBottom,
+        )
 
         Text("QUICK JUMP (CURRENT TAB)", style = MaterialTheme.typography.labelSmall, color = CyberCyan)
         Row(
