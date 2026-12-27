@@ -18,6 +18,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.net.http.SslError
 import android.webkit.ConsoleMessage
+import com.rakibtech.xrbrowser.BuildConfig
+import org.json.JSONTokener
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.RenderProcessGoneDetail
@@ -43,6 +45,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
@@ -60,17 +64,23 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -143,7 +153,10 @@ fun BrowserScreen(
     onClearSession: (Long) -> Unit,
 ) {
     val profile = profileWithProxy?.profile
-    val proxy = profileWithProxy?.proxy
+    val assignedProxy = profileWithProxy?.proxy
+    // Tools panel toggle: lets the running session bypass its assigned proxy.
+    var proxyEnabled by remember(profile?.id) { mutableStateOf(true) }
+    val proxy = if (proxyEnabled) assignedProxy else null
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
@@ -183,6 +196,8 @@ fun BrowserScreen(
     var showInspectorSheet by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
     var showZoomBar by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showToolsDialog by remember { mutableStateOf(false) }
     var showScrollToTop by remember(activeTab.id) { mutableStateOf(false) }
     var activeContextMenuTarget by remember { mutableStateOf<WebContextMenuTarget?>(null) }
     var noticeBanner by remember { mutableStateOf<BrowserBanner?>(null) }
@@ -1165,6 +1180,52 @@ fun BrowserScreen(
         }
     }
 
+    fun toggleDesktopMode() {
+        // The user agent and the fingerprint script are fixed when a WebView is
+        // created, so switching modes rebuilds this tab's WebView on the same URL.
+        val nextDesktop = !activeTab.desktopMode
+        val tabId = activeTab.id
+        val oldView = webViews.remove(tabId)
+        val currentUrl = runCatching { oldView?.url }.getOrNull()
+            ?.takeIf { it.startsWith("http") && it != "https://veil.local/lab" }
+        updateTab(tabId) {
+            it.copy(
+                desktopMode = nextDesktop,
+                url = currentUrl ?: it.url,
+                isLoading = false,
+                rendererRestartKey = it.rendererRestartKey + 1,
+            )
+        }
+        scheduleSafeDestroyWebView(oldView)
+    }
+
+    fun reloadOrStopActiveTab() {
+        val wv = webViews[activeTab.id]
+        if (activeTab.isLoading) {
+            wv?.stopLoading()
+        } else if (activeTab.url == VeilUrls.LAB_URL && wv != null) {
+            loadTargetInWebView(wv, VeilUrls.LAB_URL)
+        } else {
+            wv?.reload()
+        }
+    }
+
+    fun copyPageInfo() {
+        val wv = webViews[activeTab.id] ?: return
+        val nativeInfo = "app=" + BuildConfig.VERSION_NAME +
+            " view=" + wv.width + "x" + wv.height + "px" +
+            " density=" + wv.resources.displayMetrics.density +
+            " contentHeight=" + wv.contentHeight +
+            " viewScrollY=" + wv.scrollY +
+            " desktopMode=" + activeTab.desktopMode +
+            " textZoom=" + activeTab.zoomPercent +
+            " profile=" + profile.deviceName
+        wv.evaluateJavascript(PAGE_INFO_JS) { raw ->
+            val pageInfo = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: raw.orEmpty()
+            copyToClipboard("Page info copied", nativeInfo + "\n" + pageInfo)
+        }
+    }
+
     BackHandler {
         val currentWv = webViews[activeTab.id]
         when {
@@ -1183,40 +1244,42 @@ fun BrowserScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .windowInsetsPadding(WindowInsets.statusBars),
+            .background(MaterialTheme.colorScheme.surface)
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .navigationBarsPadding()
+            .imePadding(),
     ) {
-        // Top Omnibox Toolbar
+        // Chrome-style toolbar: home, address pill, tools, tab switcher, overflow menu
         Surface(
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                    .padding(start = 2.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.testTag("browser_close_btn"),
+                    onClick = { navigateActiveTab(VeilUrls.LAB_URL) },
+                    modifier = Modifier
+                        .size(42.dp)
+                        .testTag("browser_home_lab_btn"),
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close browser")
+                    Icon(Icons.Rounded.Home, contentDescription = "Home")
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp),
+                        .height(40.dp),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -1250,22 +1313,126 @@ fun BrowserScreen(
                 }
 
                 IconButton(
-                    onClick = {
-                        val wv = webViews[activeTab.id]
-                        if (activeTab.isLoading) {
-                            wv?.stopLoading()
-                        } else if (activeTab.url == VeilUrls.LAB_URL && wv != null) {
-                            loadTargetInWebView(wv, VeilUrls.LAB_URL)
-                        } else {
-                            wv?.reload()
-                        }
-                    },
-                    modifier = Modifier.testTag("browser_reload_btn"),
+                    onClick = { showToolsDialog = true },
+                    modifier = Modifier
+                        .size(42.dp)
+                        .testTag("browser_tools_btn"),
                 ) {
-                    Icon(
-                        if (activeTab.isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
-                        contentDescription = if (activeTab.isLoading) "Stop" else "Reload",
-                    )
+                    Icon(Icons.Rounded.Build, contentDescription = "Tools", modifier = Modifier.size(20.dp))
+                }
+
+                TabCounterButton(
+                    tabCount = tabs.size,
+                    onClick = { showTabSwitcher = true },
+                    modifier = Modifier.size(42.dp),
+                )
+
+                Box {
+                    IconButton(
+                        onClick = { showOverflowMenu = true },
+                        modifier = Modifier
+                            .size(42.dp)
+                            .testTag("browser_menu_btn"),
+                    ) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = "Menu")
+                    }
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    showOverflowMenu = false
+                                    webViews[activeTab.id]?.goBack()
+                                },
+                                enabled = activeTab.canGoBack,
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                            }
+                            IconButton(
+                                onClick = {
+                                    showOverflowMenu = false
+                                    webViews[activeTab.id]?.goForward()
+                                },
+                                enabled = activeTab.canGoForward,
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
+                            }
+                            IconButton(
+                                onClick = {
+                                    showOverflowMenu = false
+                                    reloadOrStopActiveTab()
+                                },
+                                modifier = Modifier.testTag("browser_reload_btn"),
+                            ) {
+                                Icon(
+                                    if (activeTab.isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                                    contentDescription = if (activeTab.isLoading) "Stop" else "Reload",
+                                )
+                            }
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("New tab") },
+                            onClick = {
+                                showOverflowMenu = false
+                                openNewTab(VeilUrls.LAB_URL)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Desktop site") },
+                            trailingIcon = { Checkbox(checked = activeTab.desktopMode, onCheckedChange = null) },
+                            onClick = {
+                                showOverflowMenu = false
+                                toggleDesktopMode()
+                            },
+                            modifier = Modifier.testTag("browser_desktop_toggle_btn"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Tools") },
+                            onClick = {
+                                showOverflowMenu = false
+                                showToolsDialog = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Zoom") },
+                            onClick = {
+                                showOverflowMenu = false
+                                showZoomBar = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Profile: " + profile.name.take(18)) },
+                            onClick = {
+                                showOverflowMenu = false
+                                showInspectorSheet = true
+                            },
+                            modifier = Modifier.testTag("browser_inspector_pill"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Copy page info") },
+                            onClick = {
+                                showOverflowMenu = false
+                                copyPageInfo()
+                            },
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Close browser") },
+                            onClick = {
+                                showOverflowMenu = false
+                                onClose()
+                            },
+                            modifier = Modifier.testTag("browser_close_btn"),
+                        )
+                    }
                 }
             }
         }
@@ -1448,7 +1615,7 @@ fun BrowserScreen(
                 }
             }
 
-            if (sessionReady && !activeTab.rendererCrashed) {
+            if (sessionReady && !activeTab.rendererCrashed && showZoomBar) {
                 BrowserViewportControlsOverlay(
                     zoomPercent = activeTab.zoomPercent,
                     expanded = showZoomBar,
@@ -1464,107 +1631,19 @@ fun BrowserScreen(
                 )
             }
         }
+    }
 
-        // Bottom Chrome-Style Stealth Bar with Tab Switcher
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                IconButton(
-                    onClick = { webViews[activeTab.id]?.goBack() },
-                    enabled = activeTab.canGoBack,
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                }
-
-                IconButton(
-                    onClick = { webViews[activeTab.id]?.goForward() },
-                    enabled = activeTab.canGoForward,
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
-                }
-
-                IconButton(
-                    onClick = { navigateActiveTab(VeilUrls.LAB_URL) },
-                    modifier = Modifier.testTag("browser_home_lab_btn"),
-                ) {
-                    Icon(Icons.Rounded.Home, contentDescription = "Fingerprint Lab")
-                }
-
-                IconButton(
-                    onClick = {
-                        // The user agent and the fingerprint script are fixed when a WebView is
-                        // created, so switching modes rebuilds this tab's WebView on the same URL.
-                        val nextDesktop = !activeTab.desktopMode
-                        val tabId = activeTab.id
-                        val oldView = webViews.remove(tabId)
-                        val currentUrl = runCatching { oldView?.url }.getOrNull()
-                            ?.takeIf { it.startsWith("http") && it != "https://veil.local/lab" }
-                        updateTab(tabId) {
-                            it.copy(
-                                desktopMode = nextDesktop,
-                                url = currentUrl ?: it.url,
-                                isLoading = false,
-                                rendererRestartKey = it.rendererRestartKey + 1,
-                            )
-                        }
-                        scheduleSafeDestroyWebView(oldView)
-                    },
-                    modifier = Modifier.testTag("browser_desktop_toggle_btn"),
-                ) {
-                    Icon(
-                        if (activeTab.desktopMode) Icons.Rounded.DesktopWindows else Icons.Rounded.PhoneAndroid,
-                        contentDescription = "Toggle viewport mode",
-                        tint = if (activeTab.desktopMode) CyberCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                TabCounterButton(
-                    tabCount = tabs.size,
-                    onClick = { showTabSwitcher = true },
-                )
-
-                // Profile Identity Pill
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = accent.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .clickable { showInspectorSheet = true }
-                        .testTag("browser_inspector_pill"),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            Icons.Rounded.Shield,
-                            contentDescription = "Identity inspector",
-                            tint = if (proxy != null) proxyStatusColor(proxy) else ElectricMint,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = profile.name.take(8),
-                            style = MonoBadgeStyle,
-                            color = accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
+    if (showToolsDialog) {
+        FakeProfileDialog(
+            proxyLabel = assignedProxy?.let { it.type.label + " " + it.host + ":" + it.port },
+            proxyEnabled = proxyEnabled,
+            onProxyEnabledChange = { enabled ->
+                proxyEnabled = enabled
+                showTransientBanner(if (enabled) "Proxy on" else "Proxy off: using your real IP")
+            },
+            onCopy = { label, value -> copyToClipboard("$label copied", value) },
+            onDismiss = { showToolsDialog = false },
+        )
     }
 
     if (showTabSwitcher) {
