@@ -1,0 +1,6 @@
+{
+  "name": "XR Browser",
+  "description": "Anti-detect browser with premium device fingerprints, isolated multi-profile management, and per-profile proxy routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
